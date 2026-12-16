@@ -9,7 +9,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="RutaGo" />
   <link rel="manifest" href="./manifest.json" />
-  <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.png" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
 
   <!-- MapLibre GL JS (Caché Offline) -->
@@ -49,13 +49,13 @@
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         <span id="offlineBtnText">Guardar mapa Wi-Fi</span>
       </button>
-      <button class="chip-btn" id="btnLocateMe" title="Centrar en mi ubicación GPS">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg>
-        <span>Mi GPS</span>
+      <button class="chip-btn active-follow" id="btnFollowMe" title="Seguimiento automático estilo Waze">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
+        <span id="followBtnText">Siguiendo GPS</span>
       </button>
-      <button class="chip-btn" id="btnBackupMenu" title="Respaldar o restaurar pines">
+      <button class="chip-btn" id="btnBackupMenu" title="Importar Google Maps y respaldar pines">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
-        <span>Pines</span>
+        <span>Pines / Importar</span>
       </button>
     </div>
   </header>
@@ -67,7 +67,7 @@
   </div>
 
   <!-- Botones Flotantes Inferiores -->
-  <div class="fab-stack">
+  <div class="fab-stack" id="fabStack">
     <button id="btnNewPinMode" class="fab-secondary" title="Crear nuevo pin permanente">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
       <span>Nuevo Pin</span>
@@ -84,7 +84,7 @@
       <div class="drawer-handle"></div>
       <div class="drawer-header-bar">
         <div>
-          <h2 class="drawer-title">Ruta de Hoy</h2>
+          <h2 class="drawer-title">Ruta de Hoy <span id="routeTypeBadge" class="route-type-pill"></span></h2>
           <p class="drawer-subtitle" id="drawerSubtitle">Toca un pin en el mapa y dale "Añadir a la ruta"</p>
         </div>
         <button id="btnFinishRoute" class="btn-finish-soft hidden">Finalizar ruta</button>
@@ -108,6 +108,16 @@
           </div>
         </div>
         <button class="icon-close-btn" id="btnClosePinModal">&times;</button>
+      </div>
+
+      <!-- Barra de navegación externa rápida (siempre visible en cualquier pin) -->
+      <div class="external-nav-bar">
+        <a id="btnOpenGoogleMaps" href="#" target="_blank" rel="noopener" class="ext-nav-btn gmaps">
+          <span>🗺️</span> Abrir en Google Maps
+        </a>
+        <a id="btnOpenAppleMaps" href="#" target="_blank" rel="noopener" class="ext-nav-btn amaps">
+          <span>🧭</span> Apple Maps
+        </a>
       </div>
 
       <!-- Si NO está en la ruta aún: formulario rápido para añadir -->
@@ -163,11 +173,8 @@
           <div class="cash-panel-header">
             <span>Pagos probables (toca uno o mira el cambio):</span>
           </div>
-          <div id="quickBillBubbles" class="bubbles-grid">
-            <!-- Globitos generados automáticamente según el monto -->
-          </div>
+          <div id="quickBillBubbles" class="bubbles-grid"></div>
 
-          <!-- Resultado visual del cambio -->
           <div class="change-summary-card" id="changeSummaryCard">
             <div class="change-row">
               <span>Cliente paga con:</span>
@@ -179,7 +186,6 @@
             </div>
           </div>
 
-          <!-- Ajuste rápido si NO traes cambio completo en el carro -->
           <details class="no-change-details" id="noChangeDetails">
             <summary>¿No traes ese cambio exacto en el carro? Ajustar aquí</summary>
             <div class="no-change-box">
@@ -247,11 +253,11 @@
     </div>
   </div>
 
-  <!-- MODAL: Corte del Día y Respaldo de Pines -->
+  <!-- MODAL: Corte del Día, Importar Lista Google Maps y Respaldo -->
   <div id="summaryOverlay" class="sheet-overlay hidden">
     <div class="bottom-sheet">
       <div class="sheet-header">
-        <h3>Corte del Día y Respaldo</h3>
+        <h3>Corte, Importar y Respaldo</h3>
         <button class="icon-close-btn" id="btnCloseSummary">&times;</button>
       </div>
       <div class="sheet-body">
@@ -274,15 +280,16 @@
           </div>
         </div>
 
+        <!-- Importar desde Google Takeout (CSV / GeoJSON) o Respaldo JSON -->
         <div class="backup-section">
           <h4>Pines Permanentes Guardados (<span id="totalSavedPinsCount">0</span>)</h4>
-          <p class="muted-text">Tus pines nunca se borran al finalizar rutas. Exporta una copia por seguridad.</p>
-          <div class="sheet-actions" style="margin-top: 10px;">
-            <button id="btnExportPins" class="btn-secondary-pill">⬇ Exportar Respaldo (1 clic)</button>
-            <label class="btn-secondary-pill file-upload-label">
-              ⬆ Importar Respaldo
-              <input type="file" id="inputImportPins" accept=".json" hidden />
+          <p class="muted-text">Importa tus listas de Google Maps (archivo <strong>.csv</strong> de Google Takeout o respaldo <strong>.json</strong>) de golpe sin capturar uno por uno:</p>
+          <div class="sheet-actions" style="margin-top: 10px; flex-wrap: wrap;">
+            <label class="btn-gemini-primary file-upload-label" style="padding: 11px 14px; font-size: 13px;">
+              📥 Importar Lista Google Maps (.csv / .json)
+              <input type="file" id="inputImportPins" accept=".json,.csv,.geojson" hidden />
             </label>
+            <button id="btnExportPins" class="btn-secondary-pill">⬇ Exportar Respaldo</button>
           </div>
         </div>
       </div>

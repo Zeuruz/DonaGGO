@@ -1,43 +1,38 @@
-/* RutaGo · PWA Offline-First para Reparto en iOS
- * Arquitectura:
- * - IndexedDB persistente vía Dexie (pines permanentes + ruta activa del día)
- * - MapLibre GL JS con OpenFreeMap Dark (caché agresivo vía Service Worker)
- * - Optimización local TSP (Vecino Más Cercano + 2-opt) sin internet
- * - Asistente de cobro con globitos automáticos y ajuste de cambio en carro
+/* RutaGo v3 · PWA Offline-First para Reparto en iOS
+ * Mejoras incluidas:
+ * 1. Trazado real calle por calle respetando sentidos de circulación (OSRM en Wi-Fi + caché local en IndexedDB)
+ * 2. Modo Seguimiento automático estilo Waze (cámara sigue tu vehículo y orienta rumbo)
+ * 3. Botones "Abrir en Google Maps" y "Apple Maps" en cada pin
+ * 4. Importador masivo de listas de Google Maps (.csv de Google Takeout o .geojson/.json)
  */
 
-// 1. Inicializar Base de Datos Persistente (IndexedDB)
 const db = new Dexie("RutaGoDB");
-db.version(1).stores({
+db.version(2).stores({
   permanentPins: "++id, name, icon, lng, lat, permNote, createdAt",
-  activeStops: "++id, pinId, orderIndex, amount, tempNote, payMethod, paidWith, idealChange, actualChange, netCash, delivered"
+  activeStops: "++id, pinId, orderIndex, amount, tempNote, payMethod, paidWith, idealChange, actualChange, netCash, delivered",
+  routeCache: "key, geometry, updatedAt"
 });
 
-// Solicitar almacenamiento persistente en iOS Safari para evitar borrado automático
 async function ensurePersistentStorage() {
   if (navigator.storage && navigator.storage.persist) {
-    try {
-      await navigator.storage.persist();
-    } catch (e) {
-      console.warn("Persistencia no disponible:", e);
-    }
+    try { await navigator.storage.persist(); } catch (e) {}
   }
 }
 
-// Registrar Service Worker
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./sw.js").catch(err => console.warn("SW error:", err));
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
   });
 }
 
-// Estado global en memoria
 const CHIHUAHUA_CENTER = [-106.0691, 28.6330];
 let map = null;
-let markersMap = new Map(); // pinId -> maplibregl.Marker
+let markersMap = new Map();
 let userLocation = null; // [lng, lat]
+let userHeading = 0;
 let userMarker = null;
 let gpsWatchId = null;
+let isFollowingGPS = true; // Modo Waze activo por defecto
 
 let isAddingPinMode = false;
 let editingPinId = null;
@@ -45,7 +40,6 @@ let pendingCoords = null;
 let selectedModalPinId = null;
 let selectedIcon = "🏠";
 
-// Elementos DOM frecuentes
 const $ = (id) => document.getElementById(id);
 
 function showToast(msg) {
@@ -53,40 +47,47 @@ function showToast(msg) {
   t.textContent = msg;
   t.classList.remove("hidden");
   clearTimeout(window.__toastTimer);
-  window.__toastTimer = setTimeout(() => t.classList.add("hidden"), 2600);
+  window.__toastTimer = setTimeout(() => t.classList.add("hidden"), 2800);
 }
 
-// 2. Inicializar Mapa (Ahorro extremo de batería y estilo Gemini/Maps)
+// 1. Inicializar Mapa con seguimiento estilo Waze
 function initMap() {
   map = new maplibregl.Map({
     container: "map",
     style: "https://tiles.openfreemap.org/styles/dark",
     center: CHIHUAHUA_CENTER,
-    zoom: 12.5,
-    attributionControl: false,
-    pitchWithRotate: false,
-    dragRotate: false
+    zoom: 13.5,
+    attributionControl: false
   });
 
   map.on("load", async () => {
-    // Capa para la línea de ruta optimizada
+    // Borde oscuro de la ruta para máximo contraste sobre calles
     map.addSource("route-line", {
       type: "geojson",
       data: { type: "FeatureCollection", features: [] }
     });
 
     map.addLayer({
+      id: "route-line-casing",
+      type: "line",
+      source: "route-line",
+      layout: { "line-join": "round", "line-cap": "round" },
+      paint: {
+        "line-color": "#0b0f17",
+        "line-width": 8,
+        "line-opacity": 0.75
+      }
+    });
+
+    map.addLayer({
       id: "route-line-layer",
       type: "line",
       source: "route-line",
-      layout: {
-        "line-join": "round",
-        "line-cap": "round"
-      },
+      layout: { "line-join": "round", "line-cap": "round" },
       paint: {
         "line-color": "#a8c7fa",
-        "line-width": 4.5,
-        "line-opacity": 0.88
+        "line-width": 5,
+        "line-opacity": 0.95
       }
     });
 
@@ -94,10 +95,15 @@ function initMap() {
     startBatterySmartGPS();
   });
 
-  // Mostrar/ocultar etiquetas de texto según nivel de zoom para evitar amontonamiento
+  // Si el usuario arrastra el mapa manualmente, pausar el seguimiento Waze para que pueda explorar libremente
+  map.on("dragstart", () => {
+    if (isFollowingGPS) {
+      setFollowMode(false);
+    }
+  });
+
   map.on("zoom", updatePinLabelsVisibility);
 
-  // Tocar el mapa en modo "Nuevo Pin"
   map.on("click", (e) => {
     if (!isAddingPinMode) return;
     pendingCoords = [e.lngLat.lng, e.lngLat.lat];
@@ -106,14 +112,32 @@ function initMap() {
   });
 }
 
+function setFollowMode(active) {
+  isFollowingGPS = active;
+  const btn = $("btnFollowMe");
+  const txt = $("followBtnText");
+  btn.classList.toggle("active-follow", active);
+  txt.textContent = active ? "Siguiendo GPS" : "Centrar GPS";
+
+  if (active && userLocation && map) {
+    map.easeTo({
+      center: userLocation,
+      zoom: Math.max(map.getZoom(), 15.2),
+      bearing: userHeading || 0,
+      pitch: 35,
+      duration: 600
+    });
+  } else if (!active && map) {
+    map.easeTo({ pitch: 0, bearing: 0, duration: 400 });
+  }
+}
+
 function updatePinLabelsVisibility() {
   if (!map) return;
   const z = map.getZoom();
-  const labels = document.querySelectorAll(".pin-label-tag");
-  labels.forEach(lbl => {
+  document.querySelectorAll(".pin-label-tag").forEach(lbl => {
     const isInRoute = lbl.dataset.inroute === "1";
-    // Si está en la ruta activa se ve desde zoom 11; si no, desde zoom 13.2
-    if (isInRoute || z >= 13.2) {
+    if (isInRoute || z >= 13.0) {
       lbl.style.opacity = "1";
       lbl.style.transform = "scale(1)";
     } else {
@@ -123,7 +147,7 @@ function updatePinLabelsVisibility() {
   });
 }
 
-// 3. GPS Inteligente de Bajo Consumo (se pausa al bloquear pantalla)
+// 2. GPS Inteligente con orientación rumbo estilo Waze (pausa al bloquear iPhone)
 function startBatterySmartGPS() {
   if (!("geolocation" in navigator)) return;
 
@@ -132,12 +156,24 @@ function startBatterySmartGPS() {
     gpsWatchId = navigator.geolocation.watchPosition(
       (pos) => {
         userLocation = [pos.coords.longitude, pos.coords.latitude];
+        if (typeof pos.coords.heading === "number" && !Number.isNaN(pos.coords.heading)) {
+          userHeading = pos.coords.heading;
+        }
         renderUserLocationMarker();
+
+        if (isFollowingGPS && map) {
+          map.easeTo({
+            center: userLocation,
+            bearing: userHeading || map.getBearing(),
+            pitch: 35,
+            duration: 700
+          });
+        }
       },
       (err) => console.warn("GPS aviso:", err.message),
       {
         enableHighAccuracy: true,
-        maximumAge: 8000, // Reutiliza lecturas recientes para ahorrar batería
+        maximumAge: 4000,
         timeout: 15000
       }
     );
@@ -153,11 +189,8 @@ function startBatterySmartGPS() {
   startWatch();
 
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
-      stopWatch();
-    } else {
-      startWatch();
-    }
+    if (document.hidden) stopWatch();
+    else startWatch();
   });
 }
 
@@ -165,22 +198,90 @@ function renderUserLocationMarker() {
   if (!map || !userLocation) return;
   if (!userMarker) {
     const el = document.createElement("div");
-    el.className = "user-gps-dot";
-    userMarker = new maplibregl.Marker({ element: el })
+    el.className = "user-gps-nav";
+    el.innerHTML = `<div class="user-gps-arrow"></div>`;
+    userMarker = new maplibregl.Marker({ element: el, rotationAlignment: "map" })
       .setLngLat(userLocation)
       .addTo(map);
   } else {
     userMarker.setLngLat(userLocation);
   }
+  userMarker.setRotation(userHeading || 0);
 }
 
-// 4. Renderizado de Pines Permanentes + Estado en Ruta Activa
+// 3. Trazado Real Calle por Calle (respetando sentidos en Wi-Fi + Caché en IndexedDB)
+async function buildStreetRouteGeometry(waypoints) {
+  if (waypoints.length < 2) return null;
+
+  // Llave única de la secuencia de coordenadas para reutilizar en caché offline
+  const cacheKey = waypoints.map(c => `${c[0].toFixed(5)},${c[1].toFixed(5)}`).join(";");
+  const cached = await db.routeCache.get(cacheKey);
+  if (cached && cached.geometry) {
+    $("routeTypeBadge").textContent = "Calles en caché";
+    return cached.geometry;
+  }
+
+  // Si hay Wi-Fi / internet, consultar OSRM (gratuito, respeta sentidos de calle) y guardar en caché
+  if (navigator.onLine) {
+    try {
+      const url = `https://router.project-osrm.org/route/v1/driving/${cacheKey}?overview=full&geometries=geojson`;
+      const resp = await fetch(url);
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data.routes && data.routes[0] && data.routes[0].geometry) {
+          const geom = data.routes[0].geometry;
+          await db.routeCache.put({ key: cacheKey, geometry: geom, updatedAt: Date.now() });
+          $("routeTypeBadge").textContent = "Por calles";
+          return geom;
+        }
+      }
+    } catch (e) {
+      console.warn("OSRM fallback a línea directa:", e);
+    }
+  }
+
+  // Respaldo offline si no se había pre-calculado en Wi-Fi
+  $("routeTypeBadge").textContent = "Directa offline";
+  return {
+    type: "LineString",
+    coordinates: waypoints
+  };
+}
+
+async function drawRouteLine(pins, stops) {
+  if (!map || !map.getSource("route-line")) return;
+  const pinMap = new Map(pins.map(p => [p.id, p]));
+  const waypoints = [];
+
+  if (userLocation && stops.some(s => !s.delivered)) {
+    waypoints.push(userLocation);
+  }
+
+  stops.forEach(stop => {
+    if (stop.delivered) return;
+    const p = pinMap.get(stop.pinId);
+    if (p) waypoints.push([p.lng, p.lat]);
+  });
+
+  if (waypoints.length < 2) {
+    $("routeTypeBadge").textContent = "";
+    map.getSource("route-line").setData({ type: "FeatureCollection", features: [] });
+    return;
+  }
+
+  const geometry = await buildStreetRouteGeometry(waypoints);
+  map.getSource("route-line").setData({
+    type: "FeatureCollection",
+    features: geometry ? [{ type: "Feature", geometry }] : []
+  });
+}
+
+// 4. Renderizado de Pines Permanentes + Lista Activa
 async function refreshAllUI() {
   const pins = await db.permanentPins.toArray();
   const stops = await db.activeStops.orderBy("orderIndex").toArray();
   const stopByPinId = new Map(stops.map(s => [s.pinId, s]));
 
-  // Limpiar marcadores que ya no existan
   const validIds = new Set(pins.map(p => p.id));
   for (const [id, marker] of markersMap.entries()) {
     if (!validIds.has(id)) {
@@ -189,7 +290,6 @@ async function refreshAllUI() {
     }
   }
 
-  // Crear o actualizar marcadores permanentes
   pins.forEach(pin => {
     const activeStop = stopByPinId.get(pin.id);
     let marker = markersMap.get(pin.id);
@@ -236,34 +336,10 @@ async function refreshAllUI() {
   });
 
   updatePinLabelsVisibility();
-  drawRouteLine(pins, stops);
+  await drawRouteLine(pins, stops);
   renderDrawerStops(pins, stops);
   updateTopHUD(stops);
   $("totalSavedPinsCount").textContent = pins.length;
-}
-
-function drawRouteLine(pins, stops) {
-  if (!map || !map.getSource("route-line")) return;
-  const pinMap = new Map(pins.map(p => [p.id, p]));
-  const coords = [];
-
-  if (userLocation && stops.some(s => !s.delivered)) {
-    coords.push(userLocation);
-  }
-
-  stops.forEach(stop => {
-    if (stop.delivered) return;
-    const p = pinMap.get(stop.pinId);
-    if (p) coords.push([p.lng, p.lat]);
-  });
-
-  map.getSource("route-line").setData({
-    type: "FeatureCollection",
-    features: coords.length >= 2 ? [{
-      type: "Feature",
-      geometry: { type: "LineString", coordinates: coords }
-    }] : []
-  });
 }
 
 function renderDrawerStops(pins, stops) {
@@ -313,7 +389,6 @@ function updateTopHUD(stops) {
   $("hudCounter").textContent = `${delivered}/${total} paradas`;
   $("hudProgressBar").style.width = `${pct}%`;
 
-  // Sumar corte real
   let cash = 0, terminal = 0, transfer = 0;
   stops.forEach(s => {
     if (!s.delivered) return;
@@ -335,7 +410,7 @@ function updateTopHUD(stops) {
   $("cutTotal").textContent = `$${grandTotal.toLocaleString("es-MX")}`;
 }
 
-// 5. Optimización Local de Ruta (TSP Vecino Más Cercano + 2-opt, 0 datos móviles)
+// 5. Optimización Local de Orden de Paradas
 function haversineKm(a, b) {
   const R = 6371;
   const dLat = (b[1] - a[1]) * Math.PI / 180;
@@ -355,13 +430,11 @@ async function optimizeActiveRoute() {
   const pendingStops = stops.filter(s => !s.delivered);
 
   if (pendingStops.length < 2) {
-    showToast("Agrega al menos 2 paradas pendientes para optimizar");
+    await refreshAllUI();
     return;
   }
 
   const startCoord = userLocation || (map ? [map.getCenter().lng, map.getCenter().lat] : CHIHUAHUA_CENTER);
-
-  // Vecino más cercano desde la ubicación actual
   const unvisited = [...pendingStops];
   const ordered = [];
   let currentCoord = startCoord;
@@ -383,7 +456,6 @@ async function optimizeActiveRoute() {
     if (chosenPin) currentCoord = [chosenPin.lng, chosenPin.lat];
   }
 
-  // Mejora local 2-opt para eliminar cruces innecesarios
   let improved = true;
   while (improved) {
     improved = false;
@@ -414,10 +486,10 @@ async function optimizeActiveRoute() {
   });
 
   await refreshAllUI();
-  showToast("✨ Ruta optimizada al orden más rápido");
+  showToast("✨ Ruta calculada y guardada en caché");
 }
 
-// 6. Modal de Acción sobre un Pin (Añadir a Ruta o Preparar Cobro en Carro)
+// 6. Modal de Pin + Enlaces a Google Maps / Apple Maps + Globitos de Cambio
 async function openPinActionModal(pinId) {
   selectedModalPinId = pinId;
   const pin = await db.permanentPins.get(pinId);
@@ -429,14 +501,16 @@ async function openPinActionModal(pinId) {
   $("modalPinName").textContent = pin.name;
   $("modalPinPermNote").textContent = pin.permNote || "Sin nota permanente";
 
+  // Configurar enlaces directos a Google Maps y Apple Maps
+  $("btnOpenGoogleMaps").href = `https://www.google.com/maps/dir/?api=1&destination=${pin.lat},${pin.lng}&travelmode=driving`;
+  $("btnOpenAppleMaps").href = `https://maps.apple.com/?daddr=${pin.lat},${pin.lng}&dirflg=d`;
+
   if (!activeStop) {
-    // Vista para añadir a la ruta de hoy
     $("pinAddSection").classList.remove("hidden");
     $("pinActiveSection").classList.add("hidden");
     $("tempAmountInput").value = "";
     $("tempNoteInput").value = "";
   } else {
-    // Vista de parada activa + Asistente de cobro desde el carro
     $("pinAddSection").classList.add("hidden");
     $("pinActiveSection").classList.remove("hidden");
 
@@ -450,7 +524,6 @@ async function openPinActionModal(pinId) {
   $("pinModalOverlay").classList.remove("hidden");
 }
 
-// Generador de Globitos Automáticos de Pago y Cambio
 function generateBillBubbles(amount, selectedPaidWith) {
   const container = $("quickBillBubbles");
   const amt = Math.max(0, Number(amount) || 0);
@@ -462,7 +535,6 @@ function generateBillBubbles(amount, selectedPaidWith) {
     return;
   }
 
-  // Calcular denominaciones probables superiores al monto (exacto, siguiente 50, siguiente 100, 200, 500, 1000)
   const candidates = new Set([amt]);
   const next50 = Math.ceil(amt / 50) * 50;
   const next100 = Math.ceil(amt / 100) * 100;
@@ -599,7 +671,6 @@ async function downloadVisibleZoneOffline() {
   btnText.textContent = "Guardando zona...";
   showToast("Descargando calles de la zona visible en caché...");
 
-  // Fuerza carga de tiles moviendo ligeramente los niveles de zoom en segundo plano
   const currentCenter = map.getCenter();
   const currentZoom = map.getZoom();
   const zoomLevels = [13, 14, 15];
@@ -615,7 +686,7 @@ async function downloadVisibleZoneOffline() {
   setTimeout(() => { btnText.textContent = "Guardar mapa Wi-Fi"; }, 3500);
 }
 
-// 9. Respaldo y Restauración de Pines en 1 Clic
+// 9. Importación Masiva (Google Takeout CSV / GeoJSON / Respaldo JSON)
 async function exportPermanentPins() {
   const pins = await db.permanentPins.toArray();
   const blob = new Blob([JSON.stringify({ app: "RutaGo", version: 1, exportedAt: new Date().toISOString(), pins }, null, 2)], { type: "application/json" });
@@ -628,31 +699,129 @@ async function exportPermanentPins() {
   showToast("Respaldo descargado");
 }
 
+function extractLatLngFromGoogleUrl(urlStr) {
+  if (!urlStr) return null;
+  // Soporta URLs tipo ?q=28.63,-106.06 o @28.63,-106.06 o !3d28.63!4d-106.06
+  let m = urlStr.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
+  if (m) return { lat: parseFloat(m[1]), lng: parseFloat(m[2]) };
+  m = urlStr.match(/[@?=](-?\d+\.\d+),\s*(-?\d+\.\d+)/);
+  if (m) return { lat: parseFloat(m[1]), lng: parseFloat(m[2]) };
+  return null;
+}
+
+function parseCSVRows(text) {
+  const rows = [];
+  let row = [], cur = "", inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      if (inQuotes && text[i + 1] === '"') { cur += '"'; i++; }
+      else inQuotes = !inQuotes;
+    } else if (ch === "," && !inQuotes) {
+      row.push(cur.trim()); cur = "";
+    } else if ((ch === "
+" || ch === "") && !inQuotes) {
+      if (cur.length > 0 || row.length > 0) { row.push(cur.trim()); rows.push(row); }
+      row = []; cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length > 0 || row.length > 0) { row.push(cur.trim()); rows.push(row); }
+  return rows;
+}
+
 async function importPermanentPins(file) {
   try {
     const text = await file.text();
-    const parsed = JSON.parse(text);
-    const list = Array.isArray(parsed) ? parsed : parsed.pins;
-    if (!Array.isArray(list)) throw new Error("Formato inválido");
+    const fname = file.name.toLowerCase();
+    const toInsert = [];
 
-    await db.transaction("rw", db.permanentPins, async () => {
-      for (const item of list) {
-        if (item.name && typeof item.lng === "number" && typeof item.lat === "number") {
-          await db.permanentPins.add({
-            name: item.name,
-            icon: item.icon || "🏠",
-            lng: item.lng,
-            lat: item.lat,
-            permNote: item.permNote || "",
-            createdAt: item.createdAt || Date.now()
+    if (fname.endsWith(".csv")) {
+      // Formato Google Takeout Guardados: Título, Nota, URL, Etiquetas, Comentario
+      const rows = parseCSVRows(text);
+      if (rows.length < 2) throw new Error("CSV vacío");
+      const headers = rows[0].map(h => h.toLowerCase());
+      const titleIdx = headers.findIndex(h => h.includes("título") || h.includes("title") || h.includes("nombre") || h.includes("name"));
+      const noteIdx = headers.findIndex(h => h.includes("nota") || h.includes("note") || h.includes("comentario"));
+      const urlIdx = headers.findIndex(h => h.includes("url") || h.includes("enlace") || h.includes("link"));
+      const latIdx = headers.findIndex(h => h === "lat" || h === "latitude" || h === "latitud");
+      const lngIdx = headers.findIndex(h => h === "lng" || h === "lon" || h === "longitude" || h === "longitud");
+
+      for (let r = 1; r < rows.length; r++) {
+        const cols = rows[r];
+        const name = cols[titleIdx >= 0 ? titleIdx : 0];
+        if (!name) continue;
+        let coords = null;
+        if (latIdx >= 0 && lngIdx >= 0 && cols[latIdx] && cols[lngIdx]) {
+          coords = { lat: parseFloat(cols[latIdx]), lng: parseFloat(cols[lngIdx]) };
+        } else if (urlIdx >= 0 && cols[urlIdx]) {
+          coords = extractLatLngFromGoogleUrl(cols[urlIdx]);
+        } else {
+          // Buscar URL en cualquier columna
+          for (const c of cols) {
+            coords = extractLatLngFromGoogleUrl(c);
+            if (coords) break;
+          }
+        }
+        if (coords && !Number.isNaN(coords.lat) && !Number.isNaN(coords.lng)) {
+          toInsert.push({
+            name,
+            icon: "📦",
+            lng: coords.lng,
+            lat: coords.lat,
+            permNote: noteIdx >= 0 ? (cols[noteIdx] || "") : "",
+            createdAt: Date.now()
           });
         }
       }
-    });
+    } else {
+      const parsed = JSON.parse(text);
+      if (parsed.type === "FeatureCollection" && Array.isArray(parsed.features)) {
+        // GeoJSON de Google Takeout
+        parsed.features.forEach(f => {
+          if (f.geometry && f.geometry.type === "Point" && Array.isArray(f.geometry.coordinates)) {
+            const props = f.properties || {};
+            const title = props.Title || props.name || props["Location"]?.["Business Name"] || "Punto Importado";
+            toInsert.push({
+              name: title,
+              icon: "📦",
+              lng: Number(f.geometry.coordinates[0]),
+              lat: Number(f.geometry.coordinates[1]),
+              permNote: props.Comment || props.note || "",
+              createdAt: Date.now()
+            });
+          }
+        });
+      } else {
+        const list = Array.isArray(parsed) ? parsed : parsed.pins;
+        if (!Array.isArray(list)) throw new Error("Formato no reconocido");
+        list.forEach(item => {
+          if (item.name && typeof item.lng === "number" && typeof item.lat === "number") {
+            toInsert.push({
+              name: item.name,
+              icon: item.icon || "🏠",
+              lng: item.lng,
+              lat: item.lat,
+              permNote: item.permNote || "",
+              createdAt: item.createdAt || Date.now()
+            });
+          }
+        });
+      }
+    }
+
+    if (toInsert.length === 0) {
+      showToast("No se encontraron coordenadas válidas en el archivo");
+      return;
+    }
+
+    await db.permanentPins.bulkAdd(toInsert);
     await refreshAllUI();
-    showToast(`${list.length} pines restaurados correctamente`);
+    showToast(`🎉 ${toInsert.length} pines importados al mapa`);
   } catch (e) {
-    showToast("No se pudo leer el archivo de respaldo");
+    console.error(e);
+    showToast("Error al leer el archivo. Usa .csv de Google Takeout o .json");
   }
 }
 
@@ -662,25 +831,21 @@ function escapeHtml(str) {
 
 // 10. Eventos de Interfaz
 function bindUIEvents() {
-  // Expandir/Contraer Drawer
   $("drawerHandle").addEventListener("click", () => {
     const drawer = $("routeDrawer");
     drawer.classList.toggle("expanded");
-    document.querySelector(".fab-stack").style.bottom = drawer.classList.contains("expanded")
+    $("fabStack").style.bottom = drawer.classList.contains("expanded")
       ? "calc(54vh + 14px)"
       : "calc(var(--safe-bottom) + 148px)";
   });
 
-  // Nuevo Pin Permanente
   $("btnNewPinMode").addEventListener("click", () => toggleAddPinMode(true));
   $("btnCancelAddPin").addEventListener("click", () => toggleAddPinMode(false));
 
-  // Selector de íconos
   document.querySelectorAll(".icon-choice").forEach(btn => {
     btn.addEventListener("click", () => selectIconChoice(btn.dataset.icon));
   });
 
-  // Guardar Pin Permanente
   $("btnSavePermanentPin").addEventListener("click", async () => {
     const name = $("pinNameInput").value.trim();
     if (!name) {
@@ -708,7 +873,6 @@ function bindUIEvents() {
     await refreshAllUI();
   });
 
-  // Eliminar Pin Permanente (con confirmación)
   $("btnDeletePermanentPin").addEventListener("click", async () => {
     if (!editingPinId) return;
     if (!confirm("¿Seguro que quieres eliminar este pin permanente del mapa?")) return;
@@ -722,7 +886,6 @@ function bindUIEvents() {
   $("btnCloseEditPin").addEventListener("click", () => $("editPinOverlay").classList.add("hidden"));
   $("btnClosePinModal").addEventListener("click", () => $("pinModalOverlay").classList.add("hidden"));
 
-  // Añadir Pin a la Ruta Activa
   $("btnAddToRoute").addEventListener("click", async () => {
     if (!selectedModalPinId) return;
     const count = await db.activeStops.count();
@@ -744,14 +907,12 @@ function bindUIEvents() {
 
     $("pinModalOverlay").classList.add("hidden");
     await optimizeActiveRoute();
-    showToast("Añadido y ruta recalculada");
   });
 
   $("btnEditPermanentPin").addEventListener("click", () => {
     if (selectedModalPinId) openEditExistingPinModal(selectedModalPinId);
   });
 
-  // Cambio de monto dentro de parada activa -> regenera globitos al instante
   $("activeAmountEdit").addEventListener("input", async (e) => {
     const amt = Number(e.target.value || 0);
     const stop = await db.activeStops.where("pinId").equals(selectedModalPinId).first();
@@ -764,7 +925,6 @@ function bindUIEvents() {
     await refreshAllUI();
   });
 
-  // Métodos de pago (Efectivo / Terminal / Transferencia)
   document.querySelectorAll(".pay-method-btn").forEach(btn => {
     btn.addEventListener("click", async () => {
       const method = btn.dataset.method;
@@ -777,7 +937,6 @@ function bindUIEvents() {
     });
   });
 
-  // Ajuste de cambio físico cuando no hay feria completa en el carro
   $("actualChangeCarried").addEventListener("input", async (e) => {
     const carried = Math.max(0, Number(e.target.value || 0));
     const amt = Number($("activeAmountEdit").value || 0);
@@ -798,7 +957,6 @@ function bindUIEvents() {
     });
   });
 
-  // Marcar Parada Entregada
   $("btnMarkDelivered").addEventListener("click", async () => {
     const stop = await db.activeStops.where("pinId").equals(selectedModalPinId).first();
     if (!stop) return;
@@ -808,7 +966,6 @@ function bindUIEvents() {
     showToast("✅ Entrega registrada");
   });
 
-  // Quitar parada de la ruta de hoy (sin borrar pin permanente)
   $("btnRemoveFromRoute").addEventListener("click", async () => {
     const stop = await db.activeStops.where("pinId").equals(selectedModalPinId).first();
     if (!stop) return;
@@ -818,7 +975,6 @@ function bindUIEvents() {
     showToast("Quitado de la ruta de hoy (pin intacto)");
   });
 
-  // Finalizar Ruta y Limpiar Paradas Temporales
   $("btnFinishRoute").addEventListener("click", async () => {
     if (!confirm("¿Finalizar la ruta de hoy? Se limpiarán las paradas y cobros del día, pero todos tus pines permanentes seguirán intactos en el mapa.")) return;
     await db.activeStops.clear();
@@ -827,15 +983,14 @@ function bindUIEvents() {
     showToast("Ruta finalizada · Pines permanentes listos para mañana");
   });
 
-  // Botones superiores
   $("btnOptimizeRoute").addEventListener("click", optimizeActiveRoute);
   $("btnOfflineDownload").addEventListener("click", downloadVisibleZoneOffline);
-  $("btnLocateMe").addEventListener("click", () => {
-    if (userLocation && map) {
-      map.flyTo({ center: userLocation, zoom: 15 });
-    } else {
+  $("btnFollowMe").addEventListener("click", () => {
+    if (!userLocation) {
       showToast("Buscando señal satelital GPS...");
+      return;
     }
+    setFollowMode(!isFollowingGPS);
   });
 
   $("btnOpenSummary").addEventListener("click", () => $("summaryOverlay").classList.remove("hidden"));
@@ -847,7 +1002,6 @@ function bindUIEvents() {
     if (e.target.files[0]) importPermanentPins(e.target.files[0]);
   });
 
-  // Indicador de red online/offline
   const updateNetIndicator = () => {
     $("netStatusDot").classList.toggle("offline", !navigator.onLine);
   };
@@ -856,7 +1010,6 @@ function bindUIEvents() {
   updateNetIndicator();
 }
 
-// Arranque
 window.addEventListener("DOMContentLoaded", async () => {
   await ensurePersistentStorage();
   bindUIEvents();

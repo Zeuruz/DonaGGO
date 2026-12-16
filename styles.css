@@ -1,17 +1,13 @@
 :root {
-  /* Paleta inspirada en Gemini Dark + Google Maps Slate (cero saturación agresiva, ahorro OLED) */
   --bg-base: #131314;
   --bg-surface: #1e1f20;
   --bg-surface-elevated: #282a2c;
   --bg-chip: rgba(30, 31, 32, 0.92);
   --border-subtle: rgba(255, 255, 255, 0.09);
-  --border-focus: rgba(168, 199, 250, 0.45);
 
   --text-primary: #e3e3e3;
   --text-secondary: #9aa0a6;
-  --text-muted: #757b80;
 
-  /* Acentos Gemini suaves */
   --gemini-blue: #a8c7fa;
   --gemini-blue-bg: rgba(168, 199, 250, 0.14);
   --gemini-purple: #c58af9;
@@ -182,6 +178,11 @@ html, body {
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
 }
 .chip-btn:active { transform: scale(0.97); }
+.chip-btn.active-follow {
+  background: var(--gemini-blue-bg);
+  border-color: var(--gemini-blue);
+  color: var(--gemini-blue);
+}
 
 /* Banner flotante para colocar nuevo pin */
 .floating-banner {
@@ -297,7 +298,20 @@ html, body {
 .drawer-title {
   font-size: 16px;
   font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
+
+.route-type-pill {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--success);
+  background: var(--success-bg);
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+}
+.route-type-pill:empty { display: none; }
 
 .drawer-subtitle {
   font-size: 12px;
@@ -433,7 +447,7 @@ html, body {
   justify-content: space-between;
   align-items: flex-start;
   gap: 12px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .pin-badge-title {
@@ -457,6 +471,7 @@ html, body {
   font-size: 12px;
   color: var(--text-secondary);
   margin-top: 2px;
+  line-height: 1.4;
 }
 
 .icon-close-btn {
@@ -468,6 +483,33 @@ html, body {
   border-radius: 50%;
   font-size: 20px;
   cursor: pointer;
+}
+
+/* Barra externa Google Maps / Apple Maps */
+.external-nav-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.ext-nav-btn {
+  text-decoration: none;
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  border-radius: 12px;
+  padding: 9px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.ext-nav-btn.gmaps {
+  border-color: rgba(138, 180, 248, 0.35);
+  color: var(--gemini-blue);
 }
 
 .form-row-2 {
@@ -678,7 +720,6 @@ input:focus {
   color: var(--success);
 }
 
-/* Ajuste cuando no traes cambio en el carro */
 .no-change-details {
   margin-top: 10px;
   font-size: 12px;
@@ -724,7 +765,6 @@ input:focus {
   font-weight: 500;
 }
 
-/* Selector de íconos */
 .icon-picker-row {
   display: flex;
   gap: 6px;
@@ -747,7 +787,6 @@ input:focus {
   color: var(--text-primary);
 }
 
-/* Corte del día */
 .cut-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -850,16 +889,28 @@ input:focus {
   color: #0b1911;
 }
 
-.user-gps-dot {
-  width: 18px;
-  height: 18px;
+/* Marcador estilo Waze / Navegador */
+.user-gps-nav {
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
-  background: #8ab4f8;
-  border: 3px solid #ffffff;
-  box-shadow: 0 0 0 8px rgba(138, 180, 248, 0.25);
+  background: rgba(138, 180, 248, 0.22);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.25s ease;
 }
 
-/* Toast */
+.user-gps-arrow {
+  width: 0;
+  height: 0;
+  border-left: 9px solid transparent;
+  border-right: 9px solid transparent;
+  border-bottom: 18px solid #8ab4f8;
+  filter: drop-shadow(0 0 4px rgba(0, 0, 0, 0.8));
+  transform: translateY(-2px);
+}
+
 .toast {
   position: fixed;
   top: calc(var(--safe-top) + 112px);
