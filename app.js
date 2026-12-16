@@ -1,14 +1,14 @@
-/* RutaGo v6 · PWA Offline-First para Reparto en iOS
- * - Soporta MÚLTIPLES pedidos en el mismo negocio/pin dentro de la misma vuelta (ej. distintas áreas o personas)
- * - Guarda la nota individual (área / persona) de cada pedido en el Historial y en Cuentas por Matar
- * - Botón "Cerrar vuelta" protegido dentro del cajón desplegado + pantalla de confirmación para evitar toques accidentales
- * - Conserva intacta la base de datos IndexedDB ("RutaGoDB") con todos tus pines guardados
+/* RutaGo v7 · PWA Offline-First para Reparto en iOS
+ * - Soporta PAGOS MIXTOS (ej. $150 en Efectivo + $200 en Terminal/Transferencia en el mismo pedido)
+ * - Los globitos de cambio automático usan la parte en efectivo cuando el pago es mixto
+ * - El cajón inferior muestra directamente el primer pedido pendiente abajo listo para tocar y abrir
+ * - Conserva intacta la base de datos IndexedDB ("RutaGoDB") con todos tus pines e historial
  */
 
 const db = new Dexie("RutaGoDB");
-db.version(3).stores({
+db.version(4).stores({
   permanentPins: "++id, name, icon, lng, lat, permNote, createdAt",
-  activeStops: "++id, pinId, orderIndex, amount, tempNote, payMethod, paidWith, idealChange, actualChange, netCash, delivered",
+  activeStops: "++id, pinId, orderIndex, amount, tempNote, payMethod, mixedCash, mixedElectronic, mixedSecondaryType, paidWith, idealChange, actualChange, netCash, delivered",
   routeCache: "key, geometry, updatedAt",
   routeHistory: "++id, createdAt, settled, settledAt, totalCash, totalTerminal, totalTransfer, grandTotal, items"
 });
@@ -29,7 +29,7 @@ const CHIHUAHUA_CENTER = [-106.0691, 28.6330];
 let map = null;
 let markersMap = new Map();
 let cachedPinsList = [];
-let cachedStopsByPin = new Map(); // pinId -> Array<activeStop>
+let cachedStopsByPin = new Map();
 let userLocation = null;
 let userHeading = 0;
 let userMarker = null;
@@ -40,7 +40,7 @@ let isAddingPinMode = false;
 let editingPinId = null;
 let pendingCoords = null;
 let selectedModalPinId = null;
-let selectedStopId = null; // ID del pedido específico activo dentro del pin seleccionado
+let selectedStopId = null;
 let selectedIcon = "🏠";
 
 const $ = (id) => document.getElementById(id);
@@ -68,6 +68,40 @@ function formatShortDate(ts) {
   if (isToday) return `Hoy · ${hora}`;
   const fecha = d.toLocaleDateString("es-MX", { day: "numeric", month: "short" });
   return `${fecha} · ${hora}`;
+}
+
+function getStopSplit(stop) {
+  const amt = Number(stop.amount || 0);
+  if (stop.payMethod === "mixto") {
+    const c = Math.max(0, Number(stop.mixedCash || 0));
+    const e = Math.max(0, Number(stop.mixedElectronic !== undefined ? stop.mixedElectronic : Math.max(0, amt - c)));
+    const secType = stop.mixedSecondaryType === "transferencia" ? "transferencia" : "terminal";
+    return {
+      cash: c,
+      terminal: secType === "terminal" ? e : 0,
+      transfer: secType === "transferencia" ? e : 0,
+      electronic: e,
+      secType
+    };
+  }
+  if (stop.payMethod === "terminal") {
+    return { cash: 0, terminal: amt, transfer: 0, electronic: amt, secType: "terminal" };
+  }
+  if (stop.payMethod === "transferencia") {
+    return { cash: 0, terminal: 0, transfer: amt, electronic: amt, secType: "transferencia" };
+  }
+  return { cash: amt, terminal: 0, transfer: 0, electronic: 0, secType: "terminal" };
+}
+
+function formatMethodBadge(stopOrItem) {
+  if (stopOrItem.payMethod === "mixto") {
+    const split = getStopSplit(stopOrItem);
+    const secIcon = split.secType === "transferencia" ? "📲" : "💳";
+    return `🔀 $${split.cash} efvo + ${secIcon}$${split.electronic}`;
+  }
+  if (stopOrItem.payMethod === "terminal") return "💳 Terminal";
+  if (stopOrItem.payMethod === "transferencia") return "📲 Transf.";
+  return "💵 Efectivo";
 }
 
 // 1. Inicializar Mapa
@@ -337,7 +371,6 @@ async function drawRouteLine(pins, stops) {
     waypoints.push(userLocation);
   }
 
-  // Evitar duplicar coordenadas consecutivas si hay 2 pedidos en el mismo negocio
   let lastCoordKey = waypoints.length ? `${waypoints[0][0].toFixed(5)},${waypoints[0][1].toFixed(5)}` : "";
 
   stops.forEach(stop => {
@@ -371,7 +404,6 @@ async function refreshAllUI() {
   const stops = await db.activeStops.orderBy("orderIndex").toArray();
   const history = await db.routeHistory.orderBy("createdAt").reverse().toArray();
 
-  // Agrupar pedidos activos por pinId (soporta múltiples pedidos en el mismo negocio)
   const stopsByPin = new Map();
   stops.forEach(s => {
     if (!stopsByPin.has(s.pinId)) stopsByPin.set(s.pinId, []);
@@ -461,19 +493,25 @@ function renderDrawerStops(pins, stops) {
   footerSafe.classList.remove("hidden");
   $("btnOptimizeRoute").classList.toggle("hidden", pendingCount < 2);
 
-  listEl.innerHTML = stops.map((stop, idx) => {
+  // Ordenar visualmente para que el primer pedido pendiente salga arriba del todo (visible incluso con el cajón cerrado)
+  const displayStops = [
+    ...stops.filter(s => !s.delivered),
+    ...stops.filter(s => s.delivered)
+  ];
+
+  listEl.innerHTML = displayStops.map((stop, idx) => {
     const p = pinMap.get(stop.pinId);
     if (!p) return "";
-    const methodLabel = stop.payMethod === "terminal" ? "💳 Terminal" :
-                        stop.payMethod === "transferencia" ? "📲 Transf." : "💵 Efectivo";
+    const isNextUp = !stop.delivered && idx === 0;
+    const methodLabel = formatMethodBadge(stop);
     const metaText = stop.tempNote
       ? `📝 ${escapeHtml(stop.tempNote)}`
-      : (p.permNote ? escapeHtml(p.permNote) : "Sin nota de área/persona");
+      : (p.permNote ? escapeHtml(p.permNote) : "Toca para abrir pedido y cobro");
     const metaClass = stop.tempNote ? "stop-meta" : "stop-meta plain";
 
     return `
-      <div class="stop-card ${stop.delivered ? "delivered" : ""}" onclick="openPinActionModal(${p.id}, ${stop.id})">
-        <div class="stop-order-badge">${stop.delivered ? "✓" : idx + 1}</div>
+      <div class="stop-card ${stop.delivered ? "delivered" : ""} ${isNextUp ? "next-up" : ""}" onclick="openPinActionModal(${p.id}, ${stop.id})">
+        <div class="stop-order-badge">${stop.delivered ? "✓" : stop.orderIndex + 1}</div>
         <div class="stop-info">
           <div class="stop-name">${p.icon} ${escapeHtml(p.name)}</div>
           <div class="${metaClass}">${metaText}</div>
@@ -490,14 +528,10 @@ function renderDrawerStops(pins, stops) {
 function computeStopsTotals(stopsList) {
   let cash = 0, terminal = 0, transfer = 0;
   stopsList.forEach(s => {
-    const amt = Number(s.amount || 0);
-    if (s.payMethod === "efectivo") {
-      cash += amt;
-    } else if (s.payMethod === "terminal") {
-      terminal += amt;
-    } else if (s.payMethod === "transferencia") {
-      transfer += amt;
-    }
+    const split = getStopSplit(s);
+    cash += split.cash;
+    terminal += split.terminal;
+    transfer += split.transfer;
   });
   return { cash, terminal, transfer, grandTotal: cash + terminal + transfer };
 }
@@ -511,7 +545,6 @@ function updateTopHUDAndHistory(stops, history) {
   $("hudCounter").textContent = `${delivered}/${total} pedidos`;
   $("hudProgressBar").style.width = `${pct}%`;
 
-  // Sumar lo pendiente por matar (vueltas guardadas sin matar + lo entregado en la vuelta actual)
   const unsettledRoutes = history.filter(h => !h.settled);
   let pendingCash = 0, pendingTerm = 0, pendingTransf = 0;
 
@@ -572,8 +605,7 @@ function renderHistoryList(history) {
     const btnText = isSettled ? "Reabrir cuenta" : "✅ Marcar cuenta matada";
 
     const itemsHtml = (route.items || []).map(it => {
-      const mIcon = it.payMethod === "terminal" ? "💳 Terminal" :
-                    it.payMethod === "transferencia" ? "📲 Transf." : "💵 Efectivo";
+      const mIcon = formatMethodBadge(it);
       const noteLine = it.tempNote
         ? `<div class="rh-item-note">📝 ${escapeHtml(it.tempNote)}</div>`
         : "";
@@ -584,8 +616,8 @@ function renderHistoryList(history) {
             ${noteLine}
           </div>
           <div class="rh-item-right">
-            <span class="rh-method-pill">${mIcon}</span>
             <span class="rh-item-amt">$${Number(it.amount || 0).toLocaleString("es-MX")}</span>
+            <span class="rh-method-pill">${mIcon}</span>
           </div>
         </div>
       `;
@@ -701,7 +733,7 @@ async function optimizeActiveRoute() {
   showToast("✨ Ruta calculada y guardada en caché");
 }
 
-// 7. Modal de Pin + Soporte Múltiples Pedidos en el Mismo Negocio
+// 7. Modal de Pin + Soporte Múltiples Pedidos y Pagos Mixtos
 async function openPinActionModal(pinId, specificStopId = null, forceAddMode = false) {
   selectedModalPinId = pinId;
   const pin = await db.permanentPins.get(pinId);
@@ -775,12 +807,20 @@ async function openPinActionModal(pinId, specificStopId = null, forceAddMode = f
   $("pinModalOverlay").classList.remove("hidden");
 }
 
-function generateBillBubbles(amount, selectedPaidWith) {
+function getEffectiveCashTarget(stopObj) {
+  const totalAmt = Number($("activeAmountEdit").value || 0);
+  if (stopObj && stopObj.payMethod === "mixto") {
+    return Math.max(0, Number($("mixedCashInput").value || 0));
+  }
+  return totalAmt;
+}
+
+function generateBillBubbles(cashTargetAmt, selectedPaidWith) {
   const container = $("quickBillBubbles");
-  const amt = Math.max(0, Number(amount) || 0);
+  const amt = Math.max(0, Number(cashTargetAmt) || 0);
 
   if (amt <= 0) {
-    container.innerHTML = `<span class="muted-text">Escribe el monto del pedido arriba para ver los globitos de cambio.</span>`;
+    container.innerHTML = `<span class="muted-text">Escribe el monto en efectivo para ver los globitos de cambio.</span>`;
     $("displayPaidWith").textContent = "$0";
     $("displayIdealChange").textContent = "$0";
     return;
@@ -815,7 +855,7 @@ function generateBillBubbles(amount, selectedPaidWith) {
       const billVal = Number(btn.dataset.bill);
       const idealChg = Math.max(0, billVal - amt);
       $("actualChangeCarried").value = idealChg;
-      await saveCashAssistantState(amt, billVal, idealChg, idealChg);
+      await saveCashAssistantState(billVal, idealChg, idealChg);
       generateBillBubbles(amt, billVal);
       updateChangeDisplay(amt, billVal, idealChg);
     });
@@ -825,32 +865,30 @@ function generateBillBubbles(amount, selectedPaidWith) {
   updateChangeDisplay(amt, activePaid, currentActual);
 }
 
-function updateChangeDisplay(amt, paidWith, actualCarried) {
-  const idealChange = Math.max(0, paidWith - amt);
-  $("displayPaidWith").textContent = paidWith === amt ? `Exacto ($${amt})` : `$${paidWith}`;
+function updateChangeDisplay(cashTargetAmt, paidWith, actualCarried) {
+  const idealChange = Math.max(0, paidWith - cashTargetAmt);
+  $("displayPaidWith").textContent = paidWith === cashTargetAmt ? `Exacto ($${cashTargetAmt})` : `$${paidWith}`;
   $("displayIdealChange").textContent = `$${idealChange}`;
 
   const diff = actualCarried - idealChange;
   const adviceEl = $("shortChangeAdvice");
 
   if (diff === 0) {
-    adviceEl.textContent = `Llevas el cambio exacto ($${idealChange}). Neto a tu bolsa: $${amt}.`;
+    adviceEl.textContent = `Llevas el cambio exacto ($${idealChange}). Efectivo neto cobrado: $${cashTargetAmt}.`;
   } else if (diff < 0) {
     const missing = Math.abs(diff);
-    adviceEl.textContent = `Llevas $${actualCarried} (te faltan $${missing} de feria). Pide $${missing} al cliente o queda ajuste de $${amt + missing}.`;
+    adviceEl.textContent = `Llevas $${actualCarried} (te faltan $${missing} de feria). Pide $${missing} al cliente o queda ajuste de $${cashTargetAmt + missing}.`;
   } else {
     adviceEl.textContent = `Llevas billete más grande ($${actualCarried}). Al bajar pídele $${diff} al cliente para completar.`;
   }
 }
 
-async function saveCashAssistantState(amount, paidWith, idealChange, actualChange) {
+async function saveCashAssistantState(paidWith, idealChange, actualChange) {
   if (!selectedStopId) return;
   const stop = await db.activeStops.get(selectedStopId);
   if (!stop) return;
   const netCash = Math.max(0, paidWith - actualChange);
   await db.activeStops.update(stop.id, {
-    amount,
-    payMethod: "efectivo",
     paidWith,
     idealChange,
     actualChange,
@@ -863,16 +901,38 @@ function selectPayMethodUI(method, stopObj) {
     b.classList.toggle("active", b.dataset.method === method);
   });
 
+  const isMixed = method === "mixto";
   const isCash = method === "efectivo";
-  $("cashAssistantPanel").classList.toggle("hidden", !isCash);
 
-  if (isCash) {
-    const amt = Number($("activeAmountEdit").value || 0);
-    const paid = stopObj && stopObj.paidWith >= amt ? stopObj.paidWith : amt;
-    const ideal = Math.max(0, paid - amt);
+  $("mixedPaymentPanel").classList.toggle("hidden", !isMixed);
+  $("cashAssistantPanel").classList.toggle("hidden", !isCash && !isMixed);
+
+  const totalAmt = Number($("activeAmountEdit").value || 0);
+
+  if (isMixed) {
+    const mCash = stopObj && stopObj.mixedCash !== undefined ? Number(stopObj.mixedCash) : 0;
+    const mElec = stopObj && stopObj.mixedElectronic !== undefined ? Number(stopObj.mixedElectronic) : Math.max(0, totalAmt - mCash);
+    const secType = stopObj && stopObj.mixedSecondaryType === "transferencia" ? "transferencia" : "terminal";
+
+    $("mixedCashInput").value = mCash || "";
+    $("mixedElectronicInput").value = mElec || "";
+    document.querySelectorAll(".mixed-type-pill").forEach(p => {
+      p.classList.toggle("active", p.dataset.sectype === secType);
+    });
+
+    $("cashAssistantTitle").textContent = "Cambio para la parte en efectivo del pago mixto:";
+    const paid = stopObj && stopObj.paidWith >= mCash ? stopObj.paidWith : mCash;
+    const ideal = Math.max(0, paid - mCash);
     const actual = stopObj && stopObj.actualChange !== undefined ? stopObj.actualChange : ideal;
     $("actualChangeCarried").value = actual;
-    generateBillBubbles(amt, paid);
+    generateBillBubbles(mCash, paid);
+  } else if (isCash) {
+    $("cashAssistantTitle").textContent = "Pagos probables en efectivo (toca uno o mira el cambio):";
+    const paid = stopObj && stopObj.paidWith >= totalAmt ? stopObj.paidWith : totalAmt;
+    const ideal = Math.max(0, paid - totalAmt);
+    const actual = stopObj && stopObj.actualChange !== undefined ? stopObj.actualChange : ideal;
+    $("actualChangeCarried").value = actual;
+    generateBillBubbles(totalAmt, paid);
   }
 }
 
@@ -941,7 +1001,7 @@ async function downloadVisibleZoneOffline() {
 async function exportPermanentPins() {
   const pins = await db.permanentPins.toArray();
   const history = await db.routeHistory.toArray();
-  const blob = new Blob([JSON.stringify({ app: "RutaGo", version: 2, exportedAt: new Date().toISOString(), pins, routeHistory: history }, null, 2)], { type: "application/json" });
+  const blob = new Blob([JSON.stringify({ app: "RutaGo", version: 3, exportedAt: new Date().toISOString(), pins, routeHistory: history }, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -1088,10 +1148,10 @@ function bindUIEvents() {
     const drawer = $("routeDrawer");
     drawer.classList.toggle("expanded");
     const isExp = drawer.classList.contains("expanded");
-    $("drawerExpandHint").textContent = isExp ? "▼ Ocultar" : "▲ Ver pedidos";
+    $("drawerExpandHint").textContent = isExp ? "▼ Ocultar" : "▲ Todos";
     $("fabStack").style.bottom = isExp
-      ? "calc(58vh + 14px)"
-      : "calc(var(--safe-bottom) + 148px)";
+      ? "calc(60vh + 14px)"
+      : "calc(var(--safe-bottom) + 166px)";
   });
 
   $("btnNewPinMode").addEventListener("click", () => toggleAddPinMode(true));
@@ -1141,7 +1201,6 @@ function bindUIEvents() {
   $("btnCloseEditPin").addEventListener("click", () => $("editPinOverlay").classList.add("hidden"));
   $("btnClosePinModal").addEventListener("click", () => $("pinModalOverlay").classList.add("hidden"));
 
-  // Botón "+ Otro pedido aquí" para negocios con múltiples pedidos en la misma vuelta
   $("btnShowAddAnotherForm").addEventListener("click", () => {
     if (selectedModalPinId) openPinActionModal(selectedModalPinId, null, true);
   });
@@ -1162,6 +1221,9 @@ function bindUIEvents() {
       amount,
       tempNote,
       payMethod: "efectivo",
+      mixedCash: 0,
+      mixedElectronic: 0,
+      mixedSecondaryType: "terminal",
       paidWith: amount,
       idealChange: 0,
       actualChange: 0,
@@ -1182,10 +1244,20 @@ function bindUIEvents() {
     const amt = Number(e.target.value || 0);
     const stop = await db.activeStops.get(selectedStopId);
     if (!stop) return;
-    await db.activeStops.update(stop.id, { amount: amt, netCash: amt });
-    if (stop.payMethod === "efectivo") {
-      $("actualChangeCarried").value = 0;
-      generateBillBubbles(amt, amt);
+
+    if (stop.payMethod === "mixto") {
+      const mCash = Math.min(amt, Number($("mixedCashInput").value || 0));
+      const mElec = Math.max(0, amt - mCash);
+      $("mixedCashInput").value = mCash || "";
+      $("mixedElectronicInput").value = mElec || "";
+      await db.activeStops.update(stop.id, { amount: amt, mixedCash: mCash, mixedElectronic: mElec, netCash: mCash });
+      generateBillBubbles(mCash, mCash);
+    } else {
+      await db.activeStops.update(stop.id, { amount: amt, netCash: amt });
+      if (stop.payMethod === "efectivo") {
+        $("actualChangeCarried").value = 0;
+        generateBillBubbles(amt, amt);
+      }
     }
     await refreshAllUI();
   });
@@ -1205,8 +1277,83 @@ function bindUIEvents() {
       const stop = await db.activeStops.get(selectedStopId);
       if (!stop) return;
       const amt = Number($("activeAmountEdit").value || 0);
-      await db.activeStops.update(stop.id, { payMethod: method, amount: amt, netCash: amt });
-      selectPayMethodUI(method, { ...stop, amount: amt, payMethod: method });
+
+      if (method === "mixto") {
+        const defaultCash = stop.mixedCash > 0 ? Math.min(amt, stop.mixedCash) : Math.round(amt / 2);
+        const defaultElec = Math.max(0, amt - defaultCash);
+        const updated = {
+          ...stop,
+          amount: amt,
+          payMethod: "mixto",
+          mixedCash: defaultCash,
+          mixedElectronic: defaultElec,
+          mixedSecondaryType: stop.mixedSecondaryType || "terminal",
+          paidWith: defaultCash,
+          idealChange: 0,
+          actualChange: 0,
+          netCash: defaultCash
+        };
+        await db.activeStops.update(stop.id, updated);
+        selectPayMethodUI("mixto", updated);
+      } else {
+        await db.activeStops.update(stop.id, { payMethod: method, amount: amt, netCash: amt });
+        selectPayMethodUI(method, { ...stop, amount: amt, payMethod: method });
+      }
+      await refreshAllUI();
+    });
+  });
+
+  // Auto-cálculo en Pago Mixto al escribir Efectivo
+  $("mixedCashInput").addEventListener("input", async (e) => {
+    if (!selectedStopId) return;
+    const totalAmt = Number($("activeAmountEdit").value || 0);
+    const mCash = Math.max(0, Number(e.target.value || 0));
+    const mElec = Math.max(0, totalAmt - mCash);
+    $("mixedElectronicInput").value = mElec;
+
+    $("actualChangeCarried").value = 0;
+    await db.activeStops.update(selectedStopId, {
+      mixedCash: mCash,
+      mixedElectronic: mElec,
+      paidWith: mCash,
+      idealChange: 0,
+      actualChange: 0,
+      netCash: mCash
+    });
+    generateBillBubbles(mCash, mCash);
+    await refreshAllUI();
+  });
+
+  // Auto-cálculo en Pago Mixto al escribir Tarjeta/Transferencia
+  $("mixedElectronicInput").addEventListener("input", async (e) => {
+    if (!selectedStopId) return;
+    const totalAmt = Number($("activeAmountEdit").value || 0);
+    const mElec = Math.max(0, Number(e.target.value || 0));
+    const mCash = Math.max(0, totalAmt - mElec);
+    $("mixedCashInput").value = mCash;
+
+    $("actualChangeCarried").value = 0;
+    await db.activeStops.update(selectedStopId, {
+      mixedCash: mCash,
+      mixedElectronic: mElec,
+      paidWith: mCash,
+      idealChange: 0,
+      actualChange: 0,
+      netCash: mCash
+    });
+    generateBillBubbles(mCash, mCash);
+    await refreshAllUI();
+  });
+
+  // Cambiar si el resto del pago mixto entra por Terminal o Transferencia
+  document.querySelectorAll(".mixed-type-pill").forEach(pill => {
+    pill.addEventListener("click", async () => {
+      if (!selectedStopId) return;
+      const secType = pill.dataset.sectype;
+      document.querySelectorAll(".mixed-type-pill").forEach(p => {
+        p.classList.toggle("active", p.dataset.sectype === secType);
+      });
+      await db.activeStops.update(selectedStopId, { mixedSecondaryType: secType });
       await refreshAllUI();
     });
   });
@@ -1214,12 +1361,12 @@ function bindUIEvents() {
   $("actualChangeCarried").addEventListener("input", async (e) => {
     if (!selectedStopId) return;
     const carried = Math.max(0, Number(e.target.value || 0));
-    const amt = Number($("activeAmountEdit").value || 0);
     const stop = await db.activeStops.get(selectedStopId);
-    const paidWith = stop && stop.paidWith >= amt ? stop.paidWith : amt;
-    const ideal = Math.max(0, paidWith - amt);
-    await saveCashAssistantState(amt, paidWith, ideal, carried);
-    updateChangeDisplay(amt, paidWith, carried);
+    const cashTarget = getEffectiveCashTarget(stop);
+    const paidWith = stop && stop.paidWith >= cashTarget ? stop.paidWith : cashTarget;
+    const ideal = Math.max(0, paidWith - cashTarget);
+    await saveCashAssistantState(paidWith, ideal, carried);
+    updateChangeDisplay(cashTarget, paidWith, carried);
     await refreshAllUI();
   });
 
@@ -1248,7 +1395,7 @@ function bindUIEvents() {
     showToast("Pedido quitado de la vuelta (pin intacto)");
   });
 
-  // Abrir vista previa de confirmación antes de cerrar la vuelta (anti-toques accidentales)
+  // Vista previa de confirmación antes de cerrar la vuelta
   $("btnFinishRoute").addEventListener("click", async () => {
     const stops = await db.activeStops.orderBy("orderIndex").toArray();
     if (stops.length === 0) return;
@@ -1259,8 +1406,7 @@ function bindUIEvents() {
     $("confirmFinishPreview").innerHTML = stops.map((s, idx) => {
       const p = pinMap.get(s.pinId);
       const place = p ? p.name : "Punto de entrega";
-      const mLabel = s.payMethod === "terminal" ? "💳 Terminal" :
-                     s.payMethod === "transferencia" ? "📲 Transf." : "💵 Efectivo";
+      const mLabel = formatMethodBadge(s);
       return `
         <div class="cp-row">
           <div>
@@ -1281,7 +1427,6 @@ function bindUIEvents() {
   $("btnCloseConfirmFinish").addEventListener("click", () => $("confirmFinishOverlay").classList.add("hidden"));
   $("btnCancelConfirmFinish").addEventListener("click", () => $("confirmFinishOverlay").classList.add("hidden"));
 
-  // Ejecutar cierre de vuelta confirmado y guardar en historial
   $("btnConfirmFinishExecute").addEventListener("click", async () => {
     const stops = await db.activeStops.orderBy("orderIndex").toArray();
     if (stops.length === 0) return;
@@ -1296,6 +1441,9 @@ function bindUIEvents() {
         icon: p ? p.icon : "📍",
         amount: Number(s.amount || 0),
         payMethod: s.payMethod || "efectivo",
+        mixedCash: Number(s.mixedCash || 0),
+        mixedElectronic: Number(s.mixedElectronic || 0),
+        mixedSecondaryType: s.mixedSecondaryType || "terminal",
         tempNote: s.tempNote || ""
       };
     });
@@ -1320,7 +1468,6 @@ function bindUIEvents() {
     showToast("📋 Vuelta guardada en historial · Lista para la siguiente");
   });
 
-  // Matar todas las cuentas pendientes de golpe
   $("btnSettleAllPending").addEventListener("click", async () => {
     const unsettled = await db.routeHistory.filter(r => !r.settled).toArray();
     if (unsettled.length === 0) return;
@@ -1333,7 +1480,6 @@ function bindUIEvents() {
     showToast("✅ ¡Todas las cuentas quedaron matadas!");
   });
 
-  // Limpiar historial de cuentas que ya fueron matadas
   $("btnClearSettledHistory").addEventListener("click", async () => {
     if (!confirm("¿Borrar del historial las vueltas que ya tienen cuenta matada?")) return;
     const settled = await db.routeHistory.filter(r => Boolean(r.settled)).toArray();

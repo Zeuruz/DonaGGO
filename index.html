@@ -92,21 +92,21 @@
     </button>
   </div>
 
-  <!-- Cajón Inferior Deslizable (Lista de Ruta Activa) -->
+  <!-- Cajón Inferior Deslizable (Muestra el primer pedido/siguiente parada directamente abajo) -->
   <section class="bottom-drawer" id="routeDrawer">
     <div class="drawer-handle-area" id="drawerHandle">
       <div class="drawer-handle"></div>
       <div class="drawer-header-bar">
         <div>
           <h2 class="drawer-title">Vuelta Actual <span id="routeTypeBadge" class="route-type-pill"></span></h2>
-          <p class="drawer-subtitle" id="drawerSubtitle">Toca un pin en el mapa y dale "Añadir a la ruta"</p>
+          <p class="drawer-subtitle" id="drawerSubtitle">Toca un pin en el mapa y dale "Añadir pedido"</p>
         </div>
-        <span class="drawer-expand-hint" id="drawerExpandHint">▲ Ver pedidos</span>
+        <span class="drawer-expand-hint" id="drawerExpandHint">▲ Todos</span>
       </div>
     </div>
 
     <div class="drawer-content" id="activeStopsList">
-      <!-- Tarjetas de pedidos activos inyectadas por JS -->
+      <!-- Tarjetas de pedidos activos inyectadas por JS (la primera se ve directo abajo) -->
     </div>
 
     <!-- Zona protegida al fondo del cajón desplegado para evitar toques accidentales -->
@@ -117,7 +117,7 @@
     </div>
   </section>
 
-  <!-- MODAL / BOTTOM SHEET: Detalle de Pin Permanente & Múltiples Pedidos por Negocio -->
+  <!-- MODAL / BOTTOM SHEET: Detalle de Pin Permanente, Múltiples Pedidos & Pagos Mixtos -->
   <div id="pinModalOverlay" class="sheet-overlay hidden">
     <div class="bottom-sheet">
       <div class="sheet-header">
@@ -178,7 +178,7 @@
         </div>
       </div>
 
-      <!-- Asistente de Cobro del pedido seleccionado en este negocio -->
+      <!-- Asistente de Cobro del pedido seleccionado (100% o Pago Mixto) -->
       <div id="pinActiveSection" class="sheet-body hidden">
         <div class="active-stop-banner">
           <span id="activeStopOrderLabel" class="order-pill">Pedido #1</span>
@@ -187,7 +187,7 @@
 
         <div class="form-row-2" style="margin-bottom: 10px;">
           <div class="input-group" style="margin-bottom: 0;">
-            <label for="activeAmountEdit">Monto ($)</label>
+            <label for="activeAmountEdit">Total Pedido ($)</label>
             <input type="number" id="activeAmountEdit" inputmode="decimal" placeholder="0" />
           </div>
           <div class="input-group" style="margin-bottom: 0;">
@@ -196,8 +196,8 @@
           </div>
         </div>
 
-        <label class="section-label">Método de pago (preparar antes de bajar)</label>
-        <div class="pay-methods-grid">
+        <label class="section-label">Método de pago (100% o combinado)</label>
+        <div class="pay-methods-grid-4">
           <button type="button" class="pay-method-btn active" data-method="efectivo">
             <span>💵</span> Efectivo
           </button>
@@ -205,19 +205,45 @@
             <span>💳</span> Terminal
           </button>
           <button type="button" class="pay-method-btn" data-method="transferencia">
-            <span>📲</span> Transferencia
+            <span>📲</span> Transf.
+          </button>
+          <button type="button" class="pay-method-btn" data-method="mixto">
+            <span>🔀</span> Mixto
           </button>
         </div>
 
+        <!-- Panel exclusivo para Pago Mixto (parte en efectivo + parte en tarjeta/transferencia) -->
+        <div id="mixedPaymentPanel" class="mixed-panel hidden">
+          <div class="mixed-header">Desglose de pago combinado (se calcula automático):</div>
+          <div class="mixed-inputs-row">
+            <div class="input-group" style="margin-bottom: 0;">
+              <label for="mixedCashInput">💵 En Efectivo ($)</label>
+              <input type="number" id="mixedCashInput" inputmode="decimal" placeholder="0" />
+            </div>
+            <div class="input-group" style="margin-bottom: 0;">
+              <label for="mixedElectronicInput">💳/📲 Resto ($)</label>
+              <input type="number" id="mixedElectronicInput" inputmode="decimal" placeholder="0" />
+            </div>
+          </div>
+          <div class="mixed-secondary-type-row">
+            <span>El resto entra por:</span>
+            <div class="mixed-pills">
+              <button type="button" class="mixed-type-pill active" data-sectype="terminal">💳 Terminal</button>
+              <button type="button" class="mixed-type-pill" data-sectype="transferencia">📲 Transferencia</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Asistente de Cambio en Efectivo (funciona tanto en Efectivo 100% como en la parte en efectivo del Pago Mixto) -->
         <div id="cashAssistantPanel" class="cash-panel">
           <div class="cash-panel-header">
-            <span>Pagos probables (toca uno o mira el cambio):</span>
+            <span id="cashAssistantTitle">Pagos probables en efectivo (toca uno o mira el cambio):</span>
           </div>
           <div id="quickBillBubbles" class="bubbles-grid"></div>
 
           <div class="change-summary-card" id="changeSummaryCard">
             <div class="change-row">
-              <span>Cliente paga con:</span>
+              <span>Cliente entrega en efectivo:</span>
               <strong id="displayPaidWith">Pago exacto</strong>
             </div>
             <div class="change-row highlight">
@@ -262,7 +288,7 @@
       <div class="sheet-header">
         <div>
           <h3>¿Cerrar vuelta y guardar en historial?</h3>
-          <p class="muted-text">Revisa los pedidos de esta vuelta antes de pasarlos a Cuentas por Matar</p>
+          <p class="muted-text">Revisa los pedidos y sus métodos de pago antes de pasarlos a Cuentas por Matar</p>
         </div>
         <button class="icon-close-btn" id="btnCloseConfirmFinish">&times;</button>
       </div>
@@ -321,7 +347,7 @@
       <div class="sheet-header">
         <div>
           <h3>Historial y Cuentas por Matar</h3>
-          <p class="muted-text">Cada pedido conserva su lugar, nota de área/persona, monto y método</p>
+          <p class="muted-text">Desglose exacto de efectivo, terminal, transferencia y pagos mixtos</p>
         </div>
         <button class="icon-close-btn" id="btnCloseSummary">&times;</button>
       </div>
@@ -338,7 +364,6 @@
 
       <!-- TAB 1: Cuentas por matar e historial de vueltas -->
       <div id="tabAccounts" class="tab-panel">
-        <!-- Resumen dinámico de lo pendiente por matar -->
         <div class="unsettled-hero-card" id="unsettledHeroCard">
           <div class="unsettled-top">
             <div>
