@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>RutaGo · Entregas Inteligentes</title>
+  <meta name="theme-color" content="#131314" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="RutaGo" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+
+  <!-- MapLibre GL JS (Caché Offline) -->
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+
+  <!-- Dexie.js para IndexedDB persistente en iOS -->
+  <script src="https://unpkg.com/dexie@4.0.10/dist/dexie.min.js"></script>
+
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Mapa Base -->
+  <div id="map"></div>
+
+  <!-- Barra Superior Flotante (Progreso + Corte + Estado Offline) -->
+  <header class="top-hud">
+    <div class="hud-pill progress-pill" id="btnOpenSummary" role="button" tabindex="0" aria-label="Ver resumen y corte">
+      <div class="hud-status-dot" id="netStatusDot" title="Modo Offline Listo"></div>
+      <div class="hud-progress-info">
+        <div class="hud-progress-top">
+          <span id="hudTitle">Sin ruta activa</span>
+          <span id="hudCounter" class="badge-soft">0 paradas</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="hudProgressBar" style="width: 0%;"></div>
+        </div>
+      </div>
+      <div class="hud-cash-preview">
+        <span class="hud-cash-label">Cobrado</span>
+        <span id="hudTotalCash" class="hud-cash-value">$0</span>
+      </div>
+    </div>
+
+    <div class="hud-actions-row">
+      <button class="chip-btn" id="btnOfflineDownload" title="Guardar zona visible en caché Wi-Fi">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span id="offlineBtnText">Guardar mapa Wi-Fi</span>
+      </button>
+      <button class="chip-btn" id="btnLocateMe" title="Centrar en mi ubicación GPS">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg>
+        <span>Mi GPS</span>
+      </button>
+      <button class="chip-btn" id="btnBackupMenu" title="Respaldar o restaurar pines">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+        <span>Pines</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Indicador de modo colocar pin -->
+  <div id="addPinBanner" class="floating-banner hidden">
+    <span>Toca cualquier punto del mapa para fijar un pin permanente</span>
+    <button id="btnCancelAddPin" class="banner-close">Cancelar</button>
+  </div>
+
+  <!-- Botones Flotantes Inferiores -->
+  <div class="fab-stack">
+    <button id="btnNewPinMode" class="fab-secondary" title="Crear nuevo pin permanente">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+      <span>Nuevo Pin</span>
+    </button>
+    <button id="btnOptimizeRoute" class="fab-primary hidden">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
+      <span>Optimizar Ruta</span>
+    </button>
+  </div>
+
+  <!-- Cajón Inferior Deslizable (Lista de Ruta Activa) -->
+  <section class="bottom-drawer" id="routeDrawer">
+    <div class="drawer-handle-area" id="drawerHandle">
+      <div class="drawer-handle"></div>
+      <div class="drawer-header-bar">
+        <div>
+          <h2 class="drawer-title">Ruta de Hoy</h2>
+          <p class="drawer-subtitle" id="drawerSubtitle">Toca un pin en el mapa y dale "Añadir a la ruta"</p>
+        </div>
+        <button id="btnFinishRoute" class="btn-finish-soft hidden">Finalizar ruta</button>
+      </div>
+    </div>
+
+    <div class="drawer-content" id="activeStopsList">
+      <!-- Tarjetas de paradas activas inyectadas por JS -->
+    </div>
+  </section>
+
+  <!-- MODAL / BOTTOM SHEET: Detalle de Pin Permanente & Añadir a Ruta -->
+  <div id="pinModalOverlay" class="sheet-overlay hidden">
+    <div class="bottom-sheet">
+      <div class="sheet-header">
+        <div class="pin-badge-title">
+          <span id="modalPinIcon" class="pin-emoji-lg">🏠</span>
+          <div>
+            <h3 id="modalPinName">Nombre del Cliente</h3>
+            <p id="modalPinPermNote" class="muted-text">Sin nota permanente</p>
+          </div>
+        </div>
+        <button class="icon-close-btn" id="btnClosePinModal">&times;</button>
+      </div>
+
+      <!-- Si NO está en la ruta aún: formulario rápido para añadir -->
+      <div id="pinAddSection" class="sheet-body">
+        <div class="form-row-2">
+          <div class="input-group">
+            <label for="tempAmountInput">Monto del pedido ($)</label>
+            <input type="number" id="tempAmountInput" inputmode="decimal" placeholder="0" />
+          </div>
+          <div class="input-group">
+            <label for="tempNoteInput">Nota solo para hoy</label>
+            <input type="text" id="tempNoteInput" placeholder="Ej. 2 cajas, timbre roto..." />
+          </div>
+        </div>
+
+        <div class="sheet-actions">
+          <button id="btnAddToRoute" class="btn-gemini-primary">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14M5 12h14"/></svg>
+            Añadir a la ruta
+          </button>
+          <button id="btnEditPermanentPin" class="btn-ghost-subtle">Editar pin</button>
+        </div>
+      </div>
+
+      <!-- Si YA está en la ruta: Asistente de Cobro (Preparar cambio en el carro) -->
+      <div id="pinActiveSection" class="sheet-body hidden">
+        <div class="active-stop-banner">
+          <span id="activeStopOrderLabel" class="order-pill">Parada #1</span>
+          <span id="activeStopTempNote" class="temp-note-tag"></span>
+        </div>
+
+        <div class="input-group" style="margin-bottom: 12px;">
+          <label for="activeAmountEdit">Monto del pedido ($)</label>
+          <input type="number" id="activeAmountEdit" inputmode="decimal" placeholder="0" />
+        </div>
+
+        <!-- 3 Métodos de Pago -->
+        <label class="section-label">Método de pago (preparar antes de bajar)</label>
+        <div class="pay-methods-grid">
+          <button type="button" class="pay-method-btn active" data-method="efectivo">
+            <span>💵</span> Efectivo
+          </button>
+          <button type="button" class="pay-method-btn" data-method="terminal">
+            <span>💳</span> Terminal
+          </button>
+          <button type="button" class="pay-method-btn" data-method="transferencia">
+            <span>📲</span> Transferencia
+          </button>
+        </div>
+
+        <!-- Panel Expandible de Efectivo (Globitos automáticos + Ajuste sin feria) -->
+        <div id="cashAssistantPanel" class="cash-panel">
+          <div class="cash-panel-header">
+            <span>Pagos probables (toca uno o mira el cambio):</span>
+          </div>
+          <div id="quickBillBubbles" class="bubbles-grid">
+            <!-- Globitos generados automáticamente según el monto -->
+          </div>
+
+          <!-- Resultado visual del cambio -->
+          <div class="change-summary-card" id="changeSummaryCard">
+            <div class="change-row">
+              <span>Cliente paga con:</span>
+              <strong id="displayPaidWith">Pago exacto</strong>
+            </div>
+            <div class="change-row highlight">
+              <span>Cambio a preparar:</span>
+              <strong id="displayIdealChange" class="change-big">$0</strong>
+            </div>
+          </div>
+
+          <!-- Ajuste rápido si NO traes cambio completo en el carro -->
+          <details class="no-change-details" id="noChangeDetails">
+            <summary>¿No traes ese cambio exacto en el carro? Ajustar aquí</summary>
+            <div class="no-change-box">
+              <div class="input-group">
+                <label for="actualChangeCarried">Cambio físico que llevas en mano ($)</label>
+                <div class="stepper-row">
+                  <button type="button" class="step-btn" data-step="-50">-50</button>
+                  <button type="button" class="step-btn" data-step="-10">-10</button>
+                  <input type="number" id="actualChangeCarried" inputmode="decimal" placeholder="0" />
+                  <button type="button" class="step-btn" data-step="10">+10</button>
+                  <button type="button" class="step-btn" data-step="50">+50</button>
+                </div>
+              </div>
+              <div id="shortChangeAdvice" class="advice-box">
+                Llevas el cambio exacto.
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div class="sheet-actions" style="margin-top: 14px;">
+          <button id="btnMarkDelivered" class="btn-deliver-success">
+            ✅ Marcar Entregado
+          </button>
+          <button id="btnRemoveFromRoute" class="btn-danger-soft">Quitar de hoy</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Crear o Editar Pin Permanente -->
+  <div id="editPinOverlay" class="sheet-overlay hidden">
+    <div class="bottom-sheet">
+      <div class="sheet-header">
+        <h3 id="editPinModalTitle">Nuevo Pin Permanente</h3>
+        <button class="icon-close-btn" id="btnCloseEditPin">&times;</button>
+      </div>
+      <div class="sheet-body">
+        <div class="input-group">
+          <label>Elige un ícono visual</label>
+          <div class="icon-picker-row" id="iconPickerRow">
+            <button type="button" class="icon-choice selected" data-icon="🏠">🏠 Casa</button>
+            <button type="button" class="icon-choice" data-icon="🏪">🏪 Local</button>
+            <button type="button" class="icon-choice" data-icon="🏢">🏢 Oficina</button>
+            <button type="button" class="icon-choice" data-icon="📦">📦 Bodega</button>
+            <button type="button" class="icon-choice" data-icon="⭐">⭐ VIP</button>
+          </div>
+        </div>
+
+        <div class="input-group">
+          <label for="pinNameInput">Nombre del cliente o punto (visible en mapa)</label>
+          <input type="text" id="pinNameInput" placeholder="Ej. Doña Mary · Abarrotes" />
+        </div>
+
+        <div class="input-group">
+          <label for="pinPermNoteInput">Nota permanente (se guarda para siempre)</label>
+          <input type="text" id="pinPermNoteInput" placeholder="Ej. Portón negro, tocar timbre 2" />
+        </div>
+
+        <div class="sheet-actions">
+          <button id="btnSavePermanentPin" class="btn-gemini-primary">Guardar Pin Permanente</button>
+          <button id="btnDeletePermanentPin" class="btn-danger-soft hidden">Eliminar Pin</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Corte del Día y Respaldo de Pines -->
+  <div id="summaryOverlay" class="sheet-overlay hidden">
+    <div class="bottom-sheet">
+      <div class="sheet-header">
+        <h3>Corte del Día y Respaldo</h3>
+        <button class="icon-close-btn" id="btnCloseSummary">&times;</button>
+      </div>
+      <div class="sheet-body">
+        <div class="cut-grid">
+          <div class="cut-card">
+            <span class="cut-label">💵 Efectivo en bolsa</span>
+            <strong id="cutCash" class="cut-val">$0</strong>
+          </div>
+          <div class="cut-card">
+            <span class="cut-label">💳 Terminal</span>
+            <strong id="cutTerminal" class="cut-val">$0</strong>
+          </div>
+          <div class="cut-card">
+            <span class="cut-label">📲 Transferencia</span>
+            <strong id="cutTransfer" class="cut-val">$0</strong>
+          </div>
+          <div class="cut-card total">
+            <span class="cut-label">Total Cobrado</span>
+            <strong id="cutTotal" class="cut-val">$0</strong>
+          </div>
+        </div>
+
+        <div class="backup-section">
+          <h4>Pines Permanentes Guardados (<span id="totalSavedPinsCount">0</span>)</h4>
+          <p class="muted-text">Tus pines nunca se borran al finalizar rutas. Exporta una copia por seguridad.</p>
+          <div class="sheet-actions" style="margin-top: 10px;">
+            <button id="btnExportPins" class="btn-secondary-pill">⬇ Exportar Respaldo (1 clic)</button>
+            <label class="btn-secondary-pill file-upload-label">
+              ⬆ Importar Respaldo
+              <input type="file" id="inputImportPins" accept=".json" hidden />
+            </label>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast de notificaciones rápidas -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
