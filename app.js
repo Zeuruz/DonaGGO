@@ -1,9 +1,9 @@
-/* RutaGo v3 · PWA Offline-First para Reparto en iOS
- * Mejoras incluidas:
- * 1. Trazado real calle por calle respetando sentidos de circulación (OSRM en Wi-Fi + caché local en IndexedDB)
- * 2. Modo Seguimiento automático estilo Waze (cámara sigue tu vehículo y orienta rumbo)
- * 3. Botones "Abrir en Google Maps" y "Apple Maps" en cada pin
- * 4. Importador masivo de listas de Google Maps (.csv de Google Takeout o .geojson/.json)
+/* RutaGo v4 · PWA Offline-First para Reparto en iOS
+ * - Buscador instantáneo en tiempo real por nombre o nota/descripción del pin
+ * - Trazado real calle por calle respetando sentidos de circulación (OSRM en Wi-Fi + caché local en IndexedDB)
+ * - Seguimiento automático estilo Waze
+ * - Botones directos a Google Maps y Apple Maps
+ * - Importador masivo de Google Takeout (.csv / .geojson / .json)
  */
 
 const db = new Dexie("RutaGoDB");
@@ -28,11 +28,13 @@ if ("serviceWorker" in navigator) {
 const CHIHUAHUA_CENTER = [-106.0691, 28.6330];
 let map = null;
 let markersMap = new Map();
-let userLocation = null; // [lng, lat]
+let cachedPinsList = [];
+let cachedStopsMap = new Map();
+let userLocation = null;
 let userHeading = 0;
 let userMarker = null;
 let gpsWatchId = null;
-let isFollowingGPS = true; // Modo Waze activo por defecto
+let isFollowingGPS = true;
 
 let isAddingPinMode = false;
 let editingPinId = null;
@@ -50,8 +52,21 @@ function showToast(msg) {
   window.__toastTimer = setTimeout(() => t.classList.add("hidden"), 2800);
 }
 
-// 1. Inicializar Mapa con seguimiento estilo Waze
+// Normaliza texto ignorando acentos y mayúsculas para búsqueda rápida
+function normalizeText(str) {
+  return String(str || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "");
+}
+
+// 1. Inicializar Mapa con fallback seguro
 function initMap() {
+  if (typeof maplibregl === "undefined") {
+    showToast("Error cargando librería de mapa. Revisa conexión.");
+    return;
+  }
+
   map = new maplibregl.Map({
     container: "map",
     style: "https://tiles.openfreemap.org/styles/dark",
@@ -61,7 +76,6 @@ function initMap() {
   });
 
   map.on("load", async () => {
-    // Borde oscuro de la ruta para máximo contraste sobre calles
     map.addSource("route-line", {
       type: "geojson",
       data: { type: "FeatureCollection", features: [] }
@@ -95,16 +109,14 @@ function initMap() {
     startBatterySmartGPS();
   });
 
-  // Si el usuario arrastra el mapa manualmente, pausar el seguimiento Waze para que pueda explorar libremente
   map.on("dragstart", () => {
-    if (isFollowingGPS) {
-      setFollowMode(false);
-    }
+    if (isFollowingGPS) setFollowMode(false);
   });
 
   map.on("zoom", updatePinLabelsVisibility);
 
   map.on("click", (e) => {
+    closeSearchDropdown();
     if (!isAddingPinMode) return;
     pendingCoords = [e.lngLat.lng, e.lngLat.lat];
     toggleAddPinMode(false);
@@ -147,7 +159,73 @@ function updatePinLabelsVisibility() {
   });
 }
 
-// 2. GPS Inteligente con orientación rumbo estilo Waze (pausa al bloquear iPhone)
+// 2. Buscador Instantáneo de Pines (Nombre + Descripción Permanente)
+function renderSearchResults(rawQuery) {
+  const dropdown = $("searchResultsDropdown");
+  const clearBtn = $("btnClearSearch");
+  const query = normalizeText(rawQuery.trim());
+
+  clearBtn.classList.toggle("hidden", rawQuery.length === 0);
+
+  if (!query) {
+    dropdown.classList.add("hidden");
+    dropdown.innerHTML = "";
+    return;
+  }
+
+  const matches = cachedPinsList.filter(pin => {
+    const nName = normalizeText(pin.name);
+    const nNote = normalizeText(pin.permNote);
+    return nName.includes(query) || nNote.includes(query);
+  });
+
+  if (matches.length === 0) {
+    dropdown.innerHTML = `<div class="search-empty-msg">Sin coincidencias para "${escapeHtml(rawQuery)}"</div>`;
+    dropdown.classList.remove("hidden");
+    return;
+  }
+
+  dropdown.innerHTML = matches.slice(0, 15).map(pin => {
+    const activeStop = cachedStopsMap.get(pin.id);
+    const badge = activeStop
+      ? (activeStop.delivered ? "Entregado ✓" : `Parada #${activeStop.orderIndex + 1}`)
+      : "Ver en mapa";
+    const desc = pin.permNote ? escapeHtml(pin.permNote) : "Sin descripción";
+    return `
+      <div class="search-result-item" data-pinid="${pin.id}">
+        <div class="sr-left">
+          <div class="sr-icon">${pin.icon || "🏠"}</div>
+          <div class="sr-text">
+            <div class="sr-name">${escapeHtml(pin.name)}</div>
+            <div class="sr-desc">${desc}</div>
+          </div>
+        </div>
+        <span class="sr-badge">${badge}</span>
+      </div>
+    `;
+  }).join("");
+
+  dropdown.querySelectorAll(".search-result-item").forEach(item => {
+    item.addEventListener("click", () => {
+      const pid = Number(item.dataset.pinid);
+      const pin = cachedPinsList.find(p => p.id === pid);
+      closeSearchDropdown();
+      if (pin && map) {
+        setFollowMode(false);
+        map.flyTo({ center: [pin.lng, pin.lat], zoom: 16, duration: 750 });
+        setTimeout(() => openPinActionModal(pin.id), 350);
+      }
+    });
+  });
+
+  dropdown.classList.remove("hidden");
+}
+
+function closeSearchDropdown() {
+  $("searchResultsDropdown").classList.add("hidden");
+}
+
+// 3. GPS Inteligente con orientación rumbo estilo Waze
 function startBatterySmartGPS() {
   if (!("geolocation" in navigator)) return;
 
@@ -171,11 +249,7 @@ function startBatterySmartGPS() {
         }
       },
       (err) => console.warn("GPS aviso:", err.message),
-      {
-        enableHighAccuracy: true,
-        maximumAge: 4000,
-        timeout: 15000
-      }
+      { enableHighAccuracy: true, maximumAge: 4000, timeout: 15000 }
     );
   };
 
@@ -187,7 +261,6 @@ function startBatterySmartGPS() {
   };
 
   startWatch();
-
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stopWatch();
     else startWatch();
@@ -209,11 +282,10 @@ function renderUserLocationMarker() {
   userMarker.setRotation(userHeading || 0);
 }
 
-// 3. Trazado Real Calle por Calle (respetando sentidos en Wi-Fi + Caché en IndexedDB)
+// 4. Trazado Real Calle por Calle (OSRM en Wi-Fi + Caché en IndexedDB)
 async function buildStreetRouteGeometry(waypoints) {
   if (waypoints.length < 2) return null;
 
-  // Llave única de la secuencia de coordenadas para reutilizar en caché offline
   const cacheKey = waypoints.map(c => `${c[0].toFixed(5)},${c[1].toFixed(5)}`).join(";");
   const cached = await db.routeCache.get(cacheKey);
   if (cached && cached.geometry) {
@@ -221,7 +293,6 @@ async function buildStreetRouteGeometry(waypoints) {
     return cached.geometry;
   }
 
-  // Si hay Wi-Fi / internet, consultar OSRM (gratuito, respeta sentidos de calle) y guardar en caché
   if (navigator.onLine) {
     try {
       const url = `https://router.project-osrm.org/route/v1/driving/${cacheKey}?overview=full&geometries=geojson`;
@@ -240,12 +311,8 @@ async function buildStreetRouteGeometry(waypoints) {
     }
   }
 
-  // Respaldo offline si no se había pre-calculado en Wi-Fi
   $("routeTypeBadge").textContent = "Directa offline";
-  return {
-    type: "LineString",
-    coordinates: waypoints
-  };
+  return { type: "LineString", coordinates: waypoints };
 }
 
 async function drawRouteLine(pins, stops) {
@@ -276,11 +343,14 @@ async function drawRouteLine(pins, stops) {
   });
 }
 
-// 4. Renderizado de Pines Permanentes + Lista Activa
+// 5. Renderizado de Pines Permanentes + Lista Activa
 async function refreshAllUI() {
   const pins = await db.permanentPins.toArray();
   const stops = await db.activeStops.orderBy("orderIndex").toArray();
   const stopByPinId = new Map(stops.map(s => [s.pinId, s]));
+
+  cachedPinsList = pins;
+  cachedStopsMap = stopByPinId;
 
   const validIds = new Set(pins.map(p => p.id));
   for (const [id, marker] of markersMap.entries()) {
@@ -410,7 +480,7 @@ function updateTopHUD(stops) {
   $("cutTotal").textContent = `$${grandTotal.toLocaleString("es-MX")}`;
 }
 
-// 5. Optimización Local de Orden de Paradas
+// 6. Optimización Local de Orden de Paradas
 function haversineKm(a, b) {
   const R = 6371;
   const dLat = (b[1] - a[1]) * Math.PI / 180;
@@ -489,7 +559,7 @@ async function optimizeActiveRoute() {
   showToast("✨ Ruta calculada y guardada en caché");
 }
 
-// 6. Modal de Pin + Enlaces a Google Maps / Apple Maps + Globitos de Cambio
+// 7. Modal de Pin + Enlaces a Google Maps / Apple Maps + Globitos de Cambio
 async function openPinActionModal(pinId) {
   selectedModalPinId = pinId;
   const pin = await db.permanentPins.get(pinId);
@@ -501,7 +571,6 @@ async function openPinActionModal(pinId) {
   $("modalPinName").textContent = pin.name;
   $("modalPinPermNote").textContent = pin.permNote || "Sin nota permanente";
 
-  // Configurar enlaces directos a Google Maps y Apple Maps
   $("btnOpenGoogleMaps").href = `https://www.google.com/maps/dir/?api=1&destination=${pin.lat},${pin.lng}&travelmode=driving`;
   $("btnOpenAppleMaps").href = `https://maps.apple.com/?daddr=${pin.lat},${pin.lng}&dirflg=d`;
 
@@ -625,11 +694,11 @@ function selectPayMethodUI(method, stopObj) {
   }
 }
 
-// 7. Crear / Editar Pines Permanentes
+// 8. Crear / Editar Pines Permanentes
 function toggleAddPinMode(active) {
   isAddingPinMode = active;
   $("addPinBanner").classList.toggle("hidden", !active);
-  map.getCanvas().style.cursor = active ? "crosshair" : "";
+  if (map) map.getCanvas().style.cursor = active ? "crosshair" : "";
 }
 
 function openCreatePinModal() {
@@ -664,7 +733,7 @@ function selectIconChoice(icon) {
   });
 }
 
-// 8. Pre-descarga de Zona Visible en Wi-Fi para Caché Offline
+// 9. Pre-descarga de Zona Visible en Wi-Fi para Caché Offline
 async function downloadVisibleZoneOffline() {
   if (!map) return;
   const btnText = $("offlineBtnText");
@@ -686,7 +755,7 @@ async function downloadVisibleZoneOffline() {
   setTimeout(() => { btnText.textContent = "Guardar mapa Wi-Fi"; }, 3500);
 }
 
-// 9. Importación Masiva (Google Takeout CSV / GeoJSON / Respaldo JSON)
+// 10. Importación Masiva (Google Takeout CSV / GeoJSON / Respaldo JSON)
 async function exportPermanentPins() {
   const pins = await db.permanentPins.toArray();
   const blob = new Blob([JSON.stringify({ app: "RutaGo", version: 1, exportedAt: new Date().toISOString(), pins }, null, 2)], { type: "application/json" });
@@ -701,7 +770,6 @@ async function exportPermanentPins() {
 
 function extractLatLngFromGoogleUrl(urlStr) {
   if (!urlStr) return null;
-  // Soporta URLs tipo ?q=28.63,-106.06 o @28.63,-106.06 o !3d28.63!4d-106.06
   let m = urlStr.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
   if (m) return { lat: parseFloat(m[1]), lng: parseFloat(m[2]) };
   m = urlStr.match(/[@?=](-?\d+\.\d+),\s*(-?\d+\.\d+)/);
@@ -738,7 +806,6 @@ async function importPermanentPins(file) {
     const toInsert = [];
 
     if (fname.endsWith(".csv")) {
-      // Formato Google Takeout Guardados: Título, Nota, URL, Etiquetas, Comentario
       const rows = parseCSVRows(text);
       if (rows.length < 2) throw new Error("CSV vacío");
       const headers = rows[0].map(h => h.toLowerCase());
@@ -758,7 +825,6 @@ async function importPermanentPins(file) {
         } else if (urlIdx >= 0 && cols[urlIdx]) {
           coords = extractLatLngFromGoogleUrl(cols[urlIdx]);
         } else {
-          // Buscar URL en cualquier columna
           for (const c of cols) {
             coords = extractLatLngFromGoogleUrl(c);
             if (coords) break;
@@ -778,7 +844,6 @@ async function importPermanentPins(file) {
     } else {
       const parsed = JSON.parse(text);
       if (parsed.type === "FeatureCollection" && Array.isArray(parsed.features)) {
-        // GeoJSON de Google Takeout
         parsed.features.forEach(f => {
           if (f.geometry && f.geometry.type === "Point" && Array.isArray(f.geometry.coordinates)) {
             const props = f.properties || {};
@@ -829,8 +894,20 @@ function escapeHtml(str) {
   return String(str).replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
 }
 
-// 10. Eventos de Interfaz
+// 11. Eventos de Interfaz
 function bindUIEvents() {
+  // Buscador instantáneo
+  const searchInput = $("pinSearchInput");
+  searchInput.addEventListener("input", (e) => renderSearchResults(e.target.value));
+  searchInput.addEventListener("focus", (e) => {
+    if (e.target.value.trim()) renderSearchResults(e.target.value);
+  });
+  $("btnClearSearch").addEventListener("click", () => {
+    searchInput.value = "";
+    renderSearchResults("");
+    searchInput.focus();
+  });
+
   $("drawerHandle").addEventListener("click", () => {
     const drawer = $("routeDrawer");
     drawer.classList.toggle("expanded");

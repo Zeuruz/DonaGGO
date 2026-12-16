@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="./icon.png" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
 
-  <!-- MapLibre GL JS (Caché Offline) -->
+  <!-- MapLibre GL JS -->
   <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
   <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 
@@ -25,7 +25,7 @@
   <!-- Mapa Base -->
   <div id="map"></div>
 
-  <!-- Barra Superior Flotante (Progreso + Corte + Estado Offline) -->
+  <!-- Barra Superior Flotante (Progreso + Buscador + Chips) -->
   <header class="top-hud">
     <div class="hud-pill progress-pill" id="btnOpenSummary" role="button" tabindex="0" aria-label="Ver resumen y corte">
       <div class="hud-status-dot" id="netStatusDot" title="Modo Offline Listo"></div>
@@ -42,6 +42,16 @@
         <span class="hud-cash-label">Cobrado</span>
         <span id="hudTotalCash" class="hud-cash-value">$0</span>
       </div>
+    </div>
+
+    <!-- Buscador instantáneo de pines por nombre o nota/descripción -->
+    <div class="search-bar-wrap">
+      <div class="search-input-box">
+        <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input type="search" id="pinSearchInput" placeholder="Buscar pin por nombre o descripción..." autocomplete="off" autocorrect="off" spellcheck="false" />
+        <button type="button" id="btnClearSearch" class="search-clear-btn hidden" aria-label="Limpiar búsqueda">&times;</button>
+      </div>
+      <div id="searchResultsDropdown" class="search-results-dropdown hidden"></div>
     </div>
 
     <div class="hud-actions-row">
@@ -110,7 +120,7 @@
         <button class="icon-close-btn" id="btnClosePinModal">&times;</button>
       </div>
 
-      <!-- Barra de navegación externa rápida (siempre visible en cualquier pin) -->
+      <!-- Barra de navegación externa rápida -->
       <div class="external-nav-bar">
         <a id="btnOpenGoogleMaps" href="#" target="_blank" rel="noopener" class="ext-nav-btn gmaps">
           <span>🗺️</span> Abrir en Google Maps
@@ -142,7 +152,7 @@
         </div>
       </div>
 
-      <!-- Si YA está en la ruta: Asistente de Cobro (Preparar cambio en el carro) -->
+      <!-- Si YA está en la ruta: Asistente de Cobro -->
       <div id="pinActiveSection" class="sheet-body hidden">
         <div class="active-stop-banner">
           <span id="activeStopOrderLabel" class="order-pill">Parada #1</span>
@@ -154,7 +164,6 @@
           <input type="number" id="activeAmountEdit" inputmode="decimal" placeholder="0" />
         </div>
 
-        <!-- 3 Métodos de Pago -->
         <label class="section-label">Método de pago (preparar antes de bajar)</label>
         <div class="pay-methods-grid">
           <button type="button" class="pay-method-btn active" data-method="efectivo">
@@ -168,7 +177,6 @@
           </button>
         </div>
 
-        <!-- Panel Expandible de Efectivo (Globitos automáticos + Ajuste sin feria) -->
         <div id="cashAssistantPanel" class="cash-panel">
           <div class="cash-panel-header">
             <span>Pagos probables (toca uno o mira el cambio):</span>
@@ -241,8 +249,8 @@
         </div>
 
         <div class="input-group">
-          <label for="pinPermNoteInput">Nota permanente (se guarda para siempre)</label>
-          <input type="text" id="pinPermNoteInput" placeholder="Ej. Portón negro, tocar timbre 2" />
+          <label for="pinPermNoteInput">Descripción o nota permanente (se guarda para siempre)</label>
+          <input type="text" id="pinPermNoteInput" placeholder="Ej. Portón negro, Av. Tecnológico, timbre 2" />
         </div>
 
         <div class="sheet-actions">
@@ -280,7 +288,6 @@
           </div>
         </div>
 
-        <!-- Importar desde Google Takeout (CSV / GeoJSON) o Respaldo JSON -->
         <div class="backup-section">
           <h4>Pines Permanentes Guardados (<span id="totalSavedPinsCount">0</span>)</h4>
           <p class="muted-text">Importa tus listas de Google Maps (archivo <strong>.csv</strong> de Google Takeout o respaldo <strong>.json</strong>) de golpe sin capturar uno por uno:</p>

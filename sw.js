@@ -1,4 +1,4 @@
-const APP_CACHE = "rutago-shell-v3-fix";
+const APP_CACHE = "rutago-shell-v4";
 const MAP_CACHE = "rutago-map-tiles-v1";
 
 const SHELL_ASSETS = [
@@ -37,7 +37,6 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
   const url = event.request.url;
 
-  // No cachear peticiones dinámicas de cálculo OSRM en SW (se guardan en IndexedDB)
   if (url.includes("router.project-osrm.org")) return;
 
   const isMapResource =
