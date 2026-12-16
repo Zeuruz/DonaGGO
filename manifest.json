@@ -1,7 +1,7 @@
 {
   "name": "RutaGo · Entregas Inteligentes",
   "short_name": "RutaGo",
-  "description": "Optimizador de rutas de entrega offline-first con historial por vuelta y control de cuentas por matar.",
+  "description": "Optimizador de rutas de entrega offline-first con soporte para múltiples pedidos por negocio, notas de área/persona y control blindado de cuentas por matar.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",

@@ -1,8 +1,8 @@
-/* RutaGo v5 · PWA Offline-First para Reparto en iOS
+/* RutaGo v6 · PWA Offline-First para Reparto en iOS
+ * - Soporta MÚLTIPLES pedidos en el mismo negocio/pin dentro de la misma vuelta (ej. distintas áreas o personas)
+ * - Guarda la nota individual (área / persona) de cada pedido en el Historial y en Cuentas por Matar
+ * - Botón "Cerrar vuelta" protegido dentro del cajón desplegado + pantalla de confirmación para evitar toques accidentales
  * - Conserva intacta la base de datos IndexedDB ("RutaGoDB") con todos tus pines guardados
- * - Historial por Vuelta / Ruta: guarda cada vuelta con lugar, monto y método de pago
- * - Control dinámico de "Cuentas por matar" en el restaurante (puedes acumular varias vueltas y liquidarlas cuando toque)
- * - Buscador instantáneo + trazado real por calles + seguimiento estilo Waze
  */
 
 const db = new Dexie("RutaGoDB");
@@ -29,7 +29,7 @@ const CHIHUAHUA_CENTER = [-106.0691, 28.6330];
 let map = null;
 let markersMap = new Map();
 let cachedPinsList = [];
-let cachedStopsMap = new Map();
+let cachedStopsByPin = new Map(); // pinId -> Array<activeStop>
 let userLocation = null;
 let userHeading = 0;
 let userMarker = null;
@@ -40,6 +40,7 @@ let isAddingPinMode = false;
 let editingPinId = null;
 let pendingCoords = null;
 let selectedModalPinId = null;
+let selectedStopId = null; // ID del pedido específico activo dentro del pin seleccionado
 let selectedIcon = "🏠";
 
 const $ = (id) => document.getElementById(id);
@@ -195,10 +196,13 @@ function renderSearchResults(rawQuery) {
   }
 
   dropdown.innerHTML = matches.slice(0, 15).map(pin => {
-    const activeStop = cachedStopsMap.get(pin.id);
-    const badge = activeStop
-      ? (activeStop.delivered ? "Entregado ✓" : `Parada #${activeStop.orderIndex + 1}`)
-      : "Ver en mapa";
+    const pinStops = cachedStopsByPin.get(pin.id) || [];
+    let badge = "Ver en mapa";
+    if (pinStops.length === 1) {
+      badge = pinStops[0].delivered ? "Entregado ✓" : `Pedido #${pinStops[0].orderIndex + 1}`;
+    } else if (pinStops.length > 1) {
+      badge = `${pinStops.length} pedidos`;
+    }
     const desc = pin.permNote ? escapeHtml(pin.permNote) : "Sin descripción";
     return `
       <div class="search-result-item" data-pinid="${pin.id}">
@@ -333,10 +337,19 @@ async function drawRouteLine(pins, stops) {
     waypoints.push(userLocation);
   }
 
+  // Evitar duplicar coordenadas consecutivas si hay 2 pedidos en el mismo negocio
+  let lastCoordKey = waypoints.length ? `${waypoints[0][0].toFixed(5)},${waypoints[0][1].toFixed(5)}` : "";
+
   stops.forEach(stop => {
     if (stop.delivered) return;
     const p = pinMap.get(stop.pinId);
-    if (p) waypoints.push([p.lng, p.lat]);
+    if (p) {
+      const key = `${p.lng.toFixed(5)},${p.lat.toFixed(5)}`;
+      if (key !== lastCoordKey) {
+        waypoints.push([p.lng, p.lat]);
+        lastCoordKey = key;
+      }
+    }
   });
 
   if (waypoints.length < 2) {
@@ -357,10 +370,16 @@ async function refreshAllUI() {
   const pins = await db.permanentPins.toArray();
   const stops = await db.activeStops.orderBy("orderIndex").toArray();
   const history = await db.routeHistory.orderBy("createdAt").reverse().toArray();
-  const stopByPinId = new Map(stops.map(s => [s.pinId, s]));
+
+  // Agrupar pedidos activos por pinId (soporta múltiples pedidos en el mismo negocio)
+  const stopsByPin = new Map();
+  stops.forEach(s => {
+    if (!stopsByPin.has(s.pinId)) stopsByPin.set(s.pinId, []);
+    stopsByPin.get(s.pinId).push(s);
+  });
 
   cachedPinsList = pins;
-  cachedStopsMap = stopByPinId;
+  cachedStopsByPin = stopsByPin;
 
   const validIds = new Set(pins.map(p => p.id));
   for (const [id, marker] of markersMap.entries()) {
@@ -371,7 +390,7 @@ async function refreshAllUI() {
   }
 
   pins.forEach(pin => {
-    const activeStop = stopByPinId.get(pin.id);
+    const pinStops = stopsByPin.get(pin.id) || [];
     let marker = markersMap.get(pin.id);
 
     if (!marker) {
@@ -398,17 +417,19 @@ async function refreshAllUI() {
     const labelEl = el.querySelector(".pin-label-tag");
     const headEl = el.querySelector(".pin-head");
 
-    labelEl.textContent = pin.name;
-    labelEl.dataset.inroute = activeStop ? "1" : "0";
+    labelEl.textContent = pinStops.length > 1 ? `${pin.name} (${pinStops.length})` : pin.name;
+    labelEl.dataset.inroute = pinStops.length > 0 ? "1" : "0";
 
     el.classList.remove("in-route", "delivered");
-    if (activeStop) {
-      if (activeStop.delivered) {
+    if (pinStops.length > 0) {
+      const allDelivered = pinStops.every(s => s.delivered);
+      if (allDelivered) {
         el.classList.add("delivered");
         headEl.textContent = "✓";
       } else {
         el.classList.add("in-route");
-        headEl.textContent = activeStop.orderIndex + 1;
+        const firstPending = pinStops.find(s => !s.delivered) || pinStops[0];
+        headEl.textContent = pinStops.length > 1 ? `${firstPending.orderIndex + 1}+` : (firstPending.orderIndex + 1);
       }
     } else {
       headEl.textContent = pin.icon || "🏠";
@@ -425,10 +446,11 @@ async function refreshAllUI() {
 function renderDrawerStops(pins, stops) {
   const listEl = $("activeStopsList");
   const pinMap = new Map(pins.map(p => [p.id, p]));
+  const footerSafe = $("drawerFooterSafe");
 
   if (stops.length === 0) {
-    $("drawerSubtitle").textContent = 'Toca un pin en el mapa y dale "Añadir a la ruta"';
-    $("btnFinishRoute").classList.add("hidden");
+    $("drawerSubtitle").textContent = 'Toca un pin en el mapa y dale "Añadir pedido"';
+    footerSafe.classList.add("hidden");
     $("btnOptimizeRoute").classList.add("hidden");
     listEl.innerHTML = "";
     return;
@@ -436,7 +458,7 @@ function renderDrawerStops(pins, stops) {
 
   const pendingCount = stops.filter(s => !s.delivered).length;
   $("drawerSubtitle").textContent = `${pendingCount} pendientes · ${stops.length - pendingCount} entregados`;
-  $("btnFinishRoute").classList.remove("hidden");
+  footerSafe.classList.remove("hidden");
   $("btnOptimizeRoute").classList.toggle("hidden", pendingCount < 2);
 
   listEl.innerHTML = stops.map((stop, idx) => {
@@ -444,12 +466,17 @@ function renderDrawerStops(pins, stops) {
     if (!p) return "";
     const methodLabel = stop.payMethod === "terminal" ? "💳 Terminal" :
                         stop.payMethod === "transferencia" ? "📲 Transf." : "💵 Efectivo";
+    const metaText = stop.tempNote
+      ? `📝 ${escapeHtml(stop.tempNote)}`
+      : (p.permNote ? escapeHtml(p.permNote) : "Sin nota de área/persona");
+    const metaClass = stop.tempNote ? "stop-meta" : "stop-meta plain";
+
     return `
-      <div class="stop-card ${stop.delivered ? "delivered" : ""}" onclick="openPinActionModal(${p.id})">
+      <div class="stop-card ${stop.delivered ? "delivered" : ""}" onclick="openPinActionModal(${p.id}, ${stop.id})">
         <div class="stop-order-badge">${stop.delivered ? "✓" : idx + 1}</div>
         <div class="stop-info">
           <div class="stop-name">${p.icon} ${escapeHtml(p.name)}</div>
-          <div class="stop-meta">${stop.tempNote ? escapeHtml(stop.tempNote) : (p.permNote ? escapeHtml(p.permNote) : "Listo para entrega")}</div>
+          <div class="${metaClass}">${metaText}</div>
         </div>
         <div class="stop-amount-pill">
           <div class="stop-price">$${Number(stop.amount || 0).toLocaleString("es-MX")}</div>
@@ -480,8 +507,8 @@ function updateTopHUDAndHistory(stops, history) {
   const delivered = stops.filter(s => s.delivered).length;
   const pct = total > 0 ? Math.round((delivered / total) * 100) : 0;
 
-  $("hudTitle").textContent = total === 0 ? "Sin vuelta activa" : (delivered === total ? "¡Vuelta lista para guardar!" : "Vuelta en curso");
-  $("hudCounter").textContent = `${delivered}/${total} paradas`;
+  $("hudTitle").textContent = total === 0 ? "Sin vuelta activa" : (delivered === total ? "¡Pedidos entregados!" : "Vuelta en curso");
+  $("hudCounter").textContent = `${delivered}/${total} pedidos`;
   $("hudProgressBar").style.width = `${pct}%`;
 
   // Sumar lo pendiente por matar (vueltas guardadas sin matar + lo entregado en la vuelta actual)
@@ -533,7 +560,7 @@ function updateTopHUDAndHistory(stops, history) {
 function renderHistoryList(history) {
   const container = $("routesHistoryList");
   if (history.length === 0) {
-    container.innerHTML = `<div class="search-empty-msg">Aún no has guardado vueltas. Cuando termines tus entregas toca <strong>"Guardar vuelta"</strong> para registrar el ticket aquí.</div>`;
+    container.innerHTML = `<div class="search-empty-msg">Aún no has guardado vueltas. Cuando termines tus pedidos, abre <strong>Vuelta Actual</strong> abajo y toca <strong>"Cerrar vuelta y guardar en historial"</strong>.</div>`;
     return;
   }
 
@@ -547,9 +574,15 @@ function renderHistoryList(history) {
     const itemsHtml = (route.items || []).map(it => {
       const mIcon = it.payMethod === "terminal" ? "💳 Terminal" :
                     it.payMethod === "transferencia" ? "📲 Transf." : "💵 Efectivo";
+      const noteLine = it.tempNote
+        ? `<div class="rh-item-note">📝 ${escapeHtml(it.tempNote)}</div>`
+        : "";
       return `
         <div class="rh-item-row">
-          <span class="rh-item-place">${it.icon || "📍"} ${escapeHtml(it.placeName)}</span>
+          <div class="rh-item-left">
+            <div class="rh-item-place">${it.icon || "📍"} ${escapeHtml(it.placeName)}</div>
+            ${noteLine}
+          </div>
           <div class="rh-item-right">
             <span class="rh-method-pill">${mIcon}</span>
             <span class="rh-item-amt">$${Number(it.amount || 0).toLocaleString("es-MX")}</span>
@@ -562,7 +595,7 @@ function renderHistoryList(history) {
       <div class="route-history-card ${isSettled ? "settled" : ""}">
         <div class="rh-header">
           <div>
-            <div class="rh-title">Vuelta #${vueltaNum} · ${(route.items || []).length} entregas</div>
+            <div class="rh-title">Vuelta #${vueltaNum} · ${(route.items || []).length} pedidos</div>
             <div class="rh-date">${formatShortDate(route.createdAt)}</div>
           </div>
           <span class="rh-status-badge ${badgeClass}">${badgeText}</span>
@@ -668,13 +701,13 @@ async function optimizeActiveRoute() {
   showToast("✨ Ruta calculada y guardada en caché");
 }
 
-// 7. Modal de Pin + Enlaces a Google Maps / Apple Maps + Globitos de Cambio
-async function openPinActionModal(pinId) {
+// 7. Modal de Pin + Soporte Múltiples Pedidos en el Mismo Negocio
+async function openPinActionModal(pinId, specificStopId = null, forceAddMode = false) {
   selectedModalPinId = pinId;
   const pin = await db.permanentPins.get(pinId);
   if (!pin) return;
 
-  const activeStop = await db.activeStops.where("pinId").equals(pinId).first();
+  const pinStops = await db.activeStops.where("pinId").equals(pinId).sortBy("orderIndex");
 
   $("modalPinIcon").textContent = pin.icon || "🏠";
   $("modalPinName").textContent = pin.name;
@@ -683,18 +716,58 @@ async function openPinActionModal(pinId) {
   $("btnOpenGoogleMaps").href = `https://www.google.com/maps/dir/?api=1&destination=${pin.lat},${pin.lng}&travelmode=driving`;
   $("btnOpenAppleMaps").href = `https://maps.apple.com/?daddr=${pin.lat},${pin.lng}&dirflg=d`;
 
-  if (!activeStop) {
+  const existingWrap = $("pinExistingOrdersWrap");
+  const tabsEl = $("pinOrdersTabs");
+
+  if (pinStops.length > 0) {
+    existingWrap.classList.remove("hidden");
+    $("eoCount").textContent = pinStops.length;
+
+    const targetStop = specificStopId
+      ? pinStops.find(s => s.id === specificStopId)
+      : (pinStops.find(s => !s.delivered) || pinStops[0]);
+
+    selectedStopId = forceAddMode ? null : (targetStop ? targetStop.id : null);
+
+    tabsEl.innerHTML = pinStops.map((s, i) => {
+      const isSelected = !forceAddMode && s.id === selectedStopId;
+      const shortLabel = s.tempNote ? s.tempNote.slice(0, 14) : `Pedido ${i + 1}`;
+      const statusMark = s.delivered ? "✓ " : "";
+      return `
+        <button type="button" class="po-tab ${isSelected ? "active" : ""} ${s.delivered ? "delivered" : ""}" data-stopid="${s.id}">
+          ${statusMark}${escapeHtml(shortLabel)} · $${Number(s.amount || 0)}
+        </button>
+      `;
+    }).join("");
+
+    tabsEl.querySelectorAll(".po-tab").forEach(tab => {
+      tab.addEventListener("click", () => {
+        openPinActionModal(pinId, Number(tab.dataset.stopid), false);
+      });
+    });
+  } else {
+    existingWrap.classList.add("hidden");
+    tabsEl.innerHTML = "";
+    selectedStopId = null;
+  }
+
+  if (pinStops.length === 0 || forceAddMode) {
     $("pinAddSection").classList.remove("hidden");
     $("pinActiveSection").classList.add("hidden");
+    $("addingAnotherBanner").classList.toggle("hidden", pinStops.length === 0);
     $("tempAmountInput").value = "";
     $("tempNoteInput").value = "";
   } else {
+    const activeStop = pinStops.find(s => s.id === selectedStopId) || pinStops[0];
+    selectedStopId = activeStop.id;
+
     $("pinAddSection").classList.add("hidden");
     $("pinActiveSection").classList.remove("hidden");
 
-    $("activeStopOrderLabel").textContent = `Parada #${activeStop.orderIndex + 1}`;
+    $("activeStopOrderLabel").textContent = `Pedido #${activeStop.orderIndex + 1}`;
     $("activeStopTempNote").textContent = activeStop.tempNote ? `· ${activeStop.tempNote}` : "";
     $("activeAmountEdit").value = activeStop.amount || "";
+    $("activeNoteEdit").value = activeStop.tempNote || "";
 
     selectPayMethodUI(activeStop.payMethod || "efectivo", activeStop);
   }
@@ -771,8 +844,8 @@ function updateChangeDisplay(amt, paidWith, actualCarried) {
 }
 
 async function saveCashAssistantState(amount, paidWith, idealChange, actualChange) {
-  if (!selectedModalPinId) return;
-  const stop = await db.activeStops.where("pinId").equals(selectedModalPinId).first();
+  if (!selectedStopId) return;
+  const stop = await db.activeStops.get(selectedStopId);
   if (!stop) return;
   const netCash = Math.max(0, paidWith - actualChange);
   await db.activeStops.update(stop.id, {
@@ -1014,8 +1087,10 @@ function bindUIEvents() {
   $("drawerHandle").addEventListener("click", () => {
     const drawer = $("routeDrawer");
     drawer.classList.toggle("expanded");
-    $("fabStack").style.bottom = drawer.classList.contains("expanded")
-      ? "calc(54vh + 14px)"
+    const isExp = drawer.classList.contains("expanded");
+    $("drawerExpandHint").textContent = isExp ? "▼ Ocultar" : "▲ Ver pedidos";
+    $("fabStack").style.bottom = isExp
+      ? "calc(58vh + 14px)"
       : "calc(var(--safe-bottom) + 148px)";
   });
 
@@ -1066,6 +1141,15 @@ function bindUIEvents() {
   $("btnCloseEditPin").addEventListener("click", () => $("editPinOverlay").classList.add("hidden"));
   $("btnClosePinModal").addEventListener("click", () => $("pinModalOverlay").classList.add("hidden"));
 
+  // Botón "+ Otro pedido aquí" para negocios con múltiples pedidos en la misma vuelta
+  $("btnShowAddAnotherForm").addEventListener("click", () => {
+    if (selectedModalPinId) openPinActionModal(selectedModalPinId, null, true);
+  });
+
+  $("btnCancelAddAnother").addEventListener("click", () => {
+    if (selectedModalPinId) openPinActionModal(selectedModalPinId, null, false);
+  });
+
   $("btnAddToRoute").addEventListener("click", async () => {
     if (!selectedModalPinId) return;
     const count = await db.activeStops.count();
@@ -1094,8 +1178,9 @@ function bindUIEvents() {
   });
 
   $("activeAmountEdit").addEventListener("input", async (e) => {
+    if (!selectedStopId) return;
     const amt = Number(e.target.value || 0);
-    const stop = await db.activeStops.where("pinId").equals(selectedModalPinId).first();
+    const stop = await db.activeStops.get(selectedStopId);
     if (!stop) return;
     await db.activeStops.update(stop.id, { amount: amt, netCash: amt });
     if (stop.payMethod === "efectivo") {
@@ -1105,10 +1190,19 @@ function bindUIEvents() {
     await refreshAllUI();
   });
 
+  $("activeNoteEdit").addEventListener("input", async (e) => {
+    if (!selectedStopId) return;
+    const note = e.target.value;
+    await db.activeStops.update(selectedStopId, { tempNote: note });
+    $("activeStopTempNote").textContent = note.trim() ? `· ${note.trim()}` : "";
+    await refreshAllUI();
+  });
+
   document.querySelectorAll(".pay-method-btn").forEach(btn => {
     btn.addEventListener("click", async () => {
+      if (!selectedStopId) return;
       const method = btn.dataset.method;
-      const stop = await db.activeStops.where("pinId").equals(selectedModalPinId).first();
+      const stop = await db.activeStops.get(selectedStopId);
       if (!stop) return;
       const amt = Number($("activeAmountEdit").value || 0);
       await db.activeStops.update(stop.id, { payMethod: method, amount: amt, netCash: amt });
@@ -1118,9 +1212,10 @@ function bindUIEvents() {
   });
 
   $("actualChangeCarried").addEventListener("input", async (e) => {
+    if (!selectedStopId) return;
     const carried = Math.max(0, Number(e.target.value || 0));
     const amt = Number($("activeAmountEdit").value || 0);
-    const stop = await db.activeStops.where("pinId").equals(selectedModalPinId).first();
+    const stop = await db.activeStops.get(selectedStopId);
     const paidWith = stop && stop.paidWith >= amt ? stop.paidWith : amt;
     const ideal = Math.max(0, paidWith - amt);
     await saveCashAssistantState(amt, paidWith, ideal, carried);
@@ -1138,25 +1233,56 @@ function bindUIEvents() {
   });
 
   $("btnMarkDelivered").addEventListener("click", async () => {
-    const stop = await db.activeStops.where("pinId").equals(selectedModalPinId).first();
-    if (!stop) return;
-    await db.activeStops.update(stop.id, { delivered: true });
+    if (!selectedStopId) return;
+    await db.activeStops.update(selectedStopId, { delivered: true });
     $("pinModalOverlay").classList.add("hidden");
     await refreshAllUI();
     showToast("✅ Entrega registrada");
   });
 
   $("btnRemoveFromRoute").addEventListener("click", async () => {
-    const stop = await db.activeStops.where("pinId").equals(selectedModalPinId).first();
-    if (!stop) return;
-    await db.activeStops.delete(stop.id);
+    if (!selectedStopId) return;
+    await db.activeStops.delete(selectedStopId);
     $("pinModalOverlay").classList.add("hidden");
     await refreshAllUI();
-    showToast("Quitado de la vuelta (pin intacto)");
+    showToast("Pedido quitado de la vuelta (pin intacto)");
   });
 
-  // Guardar vuelta en el historial y liberar el mapa para la siguiente vuelta
+  // Abrir vista previa de confirmación antes de cerrar la vuelta (anti-toques accidentales)
   $("btnFinishRoute").addEventListener("click", async () => {
+    const stops = await db.activeStops.orderBy("orderIndex").toArray();
+    if (stops.length === 0) return;
+
+    const pins = await db.permanentPins.toArray();
+    const pinMap = new Map(pins.map(p => [p.id, p]));
+
+    $("confirmFinishPreview").innerHTML = stops.map((s, idx) => {
+      const p = pinMap.get(s.pinId);
+      const place = p ? p.name : "Punto de entrega";
+      const mLabel = s.payMethod === "terminal" ? "💳 Terminal" :
+                     s.payMethod === "transferencia" ? "📲 Transf." : "💵 Efectivo";
+      return `
+        <div class="cp-row">
+          <div>
+            <strong>#${idx + 1} · ${escapeHtml(place)}</strong>
+            ${s.tempNote ? `<div class="cp-note">📝 ${escapeHtml(s.tempNote)}</div>` : ""}
+          </div>
+          <div style="text-align: right;">
+            <strong>$${Number(s.amount || 0).toLocaleString("es-MX")}</strong>
+            <div style="font-size: 11px; color: var(--gemini-blue);">${mLabel}</div>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    $("confirmFinishOverlay").classList.remove("hidden");
+  });
+
+  $("btnCloseConfirmFinish").addEventListener("click", () => $("confirmFinishOverlay").classList.add("hidden"));
+  $("btnCancelConfirmFinish").addEventListener("click", () => $("confirmFinishOverlay").classList.add("hidden"));
+
+  // Ejecutar cierre de vuelta confirmado y guardar en historial
+  $("btnConfirmFinishExecute").addEventListener("click", async () => {
     const stops = await db.activeStops.orderBy("orderIndex").toArray();
     if (stops.length === 0) return;
 
@@ -1188,6 +1314,7 @@ function bindUIEvents() {
     });
 
     await db.activeStops.clear();
+    $("confirmFinishOverlay").classList.add("hidden");
     await refreshAllUI();
     openSummaryModal("tabAccounts");
     showToast("📋 Vuelta guardada en historial · Lista para la siguiente");

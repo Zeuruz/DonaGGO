@@ -1,4 +1,4 @@
-const APP_CACHE = "rutago-shell-v5";
+const APP_CACHE = "rutago-shell-v6";
 const MAP_CACHE = "rutago-map-tiles-v1";
 
 const SHELL_ASSETS = [
