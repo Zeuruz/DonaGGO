@@ -1,7 +1,7 @@
 {
   "name": "RutaGo · Entregas Inteligentes",
   "short_name": "RutaGo",
-  "description": "Optimizador de rutas de entrega offline-first con pagos mixtos (efectivo + terminal/transferencia), vista previa de primera parada en el cajón y control de cuentas por matar.",
+  "description": "Optimizador de rutas de entrega offline-first con botones deslizables (slide-to-confirm), desglose mixto multi-entrada con suma rápida y subdesglose en historial.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",

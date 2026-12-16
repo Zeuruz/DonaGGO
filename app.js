@@ -1,14 +1,16 @@
-/* RutaGo v7 · PWA Offline-First para Reparto en iOS
- * - Soporta PAGOS MIXTOS (ej. $150 en Efectivo + $200 en Terminal/Transferencia en el mismo pedido)
- * - Los globitos de cambio automático usan la parte en efectivo cuando el pago es mixto
- * - El cajón inferior muestra directamente el primer pedido pendiente abajo listo para tocar y abrir
- * - Conserva intacta la base de datos IndexedDB ("RutaGoDB") con todos tus pines e historial
+/* RutaGo v8 · PWA Offline-First para Reparto en iOS
+ * - Botones deslizables (slide-to-confirm de izquierda a derecha) para Entregar, Cerrar Vuelta y Quitar Pedido
+ * - Confirmación explícita al quitar pedido de la ruta
+ * - Desglose de pago combinado (Mixto) con botones "+ Añadir" para sumar múltiples montos de efectivo y tarjeta/transferencia en el mismo negocio
+ * - Símbolo de pesos ($) visible en todos los campos monetarios
+ * - Subdesglose detallado por negocio dentro del Historial de Vueltas / Cuentas por Matar
+ * - Conserva intacta la base de datos IndexedDB ("RutaGoDB")
  */
 
 const db = new Dexie("RutaGoDB");
-db.version(4).stores({
+db.version(5).stores({
   permanentPins: "++id, name, icon, lng, lat, permNote, createdAt",
-  activeStops: "++id, pinId, orderIndex, amount, tempNote, payMethod, mixedCash, mixedElectronic, mixedSecondaryType, paidWith, idealChange, actualChange, netCash, delivered",
+  activeStops: "++id, pinId, orderIndex, amount, tempNote, payMethod, mixedCash, mixedElectronic, mixedCashEntries, mixedElecEntries, mixedSecondaryType, paidWith, idealChange, actualChange, netCash, delivered",
   routeCache: "key, geometry, updatedAt",
   routeHistory: "++id, createdAt, settled, settledAt, totalCash, totalTerminal, totalTransfer, grandTotal, items"
 });
@@ -70,27 +72,41 @@ function formatShortDate(ts) {
   return `${fecha} · ${hora}`;
 }
 
+function getNormalizedEntries(arr, fallbackSingle) {
+  if (Array.isArray(arr) && arr.length > 0) {
+    return arr.map(v => Number(v || 0));
+  }
+  return [Number(fallbackSingle || 0)];
+}
+
 function getStopSplit(stop) {
   const amt = Number(stop.amount || 0);
   if (stop.payMethod === "mixto") {
-    const c = Math.max(0, Number(stop.mixedCash || 0));
-    const e = Math.max(0, Number(stop.mixedElectronic !== undefined ? stop.mixedElectronic : Math.max(0, amt - c)));
+    const cashArr = getNormalizedEntries(stop.mixedCashEntries, stop.mixedCash);
+    const elecArr = getNormalizedEntries(
+      stop.mixedElecEntries,
+      stop.mixedElectronic !== undefined ? stop.mixedElectronic : Math.max(0, amt - cashArr.reduce((a, b) => a + b, 0))
+    );
+    const c = cashArr.reduce((a, b) => a + Math.max(0, Number(b || 0)), 0);
+    const e = elecArr.reduce((a, b) => a + Math.max(0, Number(b || 0)), 0);
     const secType = stop.mixedSecondaryType === "transferencia" ? "transferencia" : "terminal";
     return {
       cash: c,
       terminal: secType === "terminal" ? e : 0,
       transfer: secType === "transferencia" ? e : 0,
       electronic: e,
+      cashEntries: cashArr,
+      elecEntries: elecArr,
       secType
     };
   }
   if (stop.payMethod === "terminal") {
-    return { cash: 0, terminal: amt, transfer: 0, electronic: amt, secType: "terminal" };
+    return { cash: 0, terminal: amt, transfer: 0, electronic: amt, cashEntries: [], elecEntries: [amt], secType: "terminal" };
   }
   if (stop.payMethod === "transferencia") {
-    return { cash: 0, terminal: 0, transfer: amt, electronic: amt, secType: "transferencia" };
+    return { cash: 0, terminal: 0, transfer: amt, electronic: amt, cashEntries: [], elecEntries: [amt], secType: "transferencia" };
   }
-  return { cash: amt, terminal: 0, transfer: 0, electronic: 0, secType: "terminal" };
+  return { cash: amt, terminal: 0, transfer: 0, electronic: 0, cashEntries: [amt], elecEntries: [], secType: "terminal" };
 }
 
 function formatMethodBadge(stopOrItem) {
@@ -102,6 +118,94 @@ function formatMethodBadge(stopOrItem) {
   if (stopOrItem.payMethod === "terminal") return "💳 Terminal";
   if (stopOrItem.payMethod === "transferencia") return "📲 Transf.";
   return "💵 Efectivo";
+}
+
+// 0. Componente Reutilizable Slide-to-Confirm (Deslizar de izquierda a derecha)
+function initSlideControl(trackId, onConfirmCallback) {
+  const track = $(trackId);
+  if (!track) return;
+  const thumb = track.querySelector(".slide-thumb");
+  const fill = track.querySelector(".slide-fill");
+  const label = track.querySelector(".slide-label");
+
+  let isDragging = false;
+  let startX = 0;
+  let currentOffset = 0;
+
+  const resetSlider = (animated = true) => {
+    currentOffset = 0;
+    const transition = animated ? "all 0.25s cubic-bezier(0.22, 1, 0.36, 1)" : "none";
+    thumb.style.transition = transition;
+    fill.style.transition = transition;
+    thumb.style.transform = "translateX(0px)";
+    fill.style.width = "52px";
+    label.style.opacity = "1";
+  };
+
+  track.resetSlider = resetSlider;
+
+  const getMaxSlide = () => Math.max(10, track.clientWidth - thumb.clientWidth - 8);
+
+  const onStart = (clientX) => {
+    isDragging = true;
+    startX = clientX - currentOffset;
+    thumb.style.transition = "none";
+    fill.style.transition = "none";
+  };
+
+  const onMove = (clientX) => {
+    if (!isDragging) return;
+    const maxSlide = getMaxSlide();
+    currentOffset = Math.max(0, Math.min(maxSlide, clientX - startX));
+    const ratio = currentOffset / maxSlide;
+    thumb.style.transform = `translateX(${currentOffset}px)`;
+    fill.style.width = `${52 + currentOffset}px`;
+    label.style.opacity = String(Math.max(0.15, 1 - ratio * 1.15));
+  };
+
+  const onEnd = async () => {
+    if (!isDragging) return;
+    isDragging = false;
+    const maxSlide = getMaxSlide();
+    if (currentOffset >= maxSlide * 0.84) {
+      thumb.style.transition = "all 0.15s ease";
+      fill.style.transition = "all 0.15s ease";
+      thumb.style.transform = `translateX(${maxSlide}px)`;
+      fill.style.width = `${52 + maxSlide}px`;
+      label.style.opacity = "0";
+      if (navigator.vibrate) {
+        try { navigator.vibrate(35); } catch (e) {}
+      }
+      setTimeout(async () => {
+        await onConfirmCallback();
+        resetSlider(false);
+      }, 160);
+    } else {
+      resetSlider(true);
+    }
+  };
+
+  thumb.addEventListener("touchstart", (e) => {
+    if (e.touches[0]) onStart(e.touches[0].clientX);
+  }, { passive: true });
+
+  window.addEventListener("touchmove", (e) => {
+    if (isDragging && e.touches[0]) onMove(e.touches[0].clientX);
+  }, { passive: true });
+
+  window.addEventListener("touchend", onEnd);
+  window.addEventListener("touchcancel", onEnd);
+
+  thumb.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    onStart(e.clientX);
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (isDragging) onMove(e.clientX);
+  });
+
+  window.addEventListener("mouseup", onEnd);
 }
 
 // 1. Inicializar Mapa
@@ -493,7 +597,6 @@ function renderDrawerStops(pins, stops) {
   footerSafe.classList.remove("hidden");
   $("btnOptimizeRoute").classList.toggle("hidden", pendingCount < 2);
 
-  // Ordenar visualmente para que el primer pedido pendiente salga arriba del todo (visible incluso con el cajón cerrado)
   const displayStops = [
     ...stops.filter(s => !s.delivered),
     ...stops.filter(s => s.delivered)
@@ -590,10 +693,33 @@ function updateTopHUDAndHistory(stops, history) {
   renderHistoryList(history);
 }
 
+function buildItemSubbreakdownHtml(it) {
+  if (it.payMethod !== "mixto") return "";
+  const split = getStopSplit(it);
+  const secIcon = split.secType === "transferencia" ? "📲 Transferencia" : "💳 Terminal";
+  const cashParts = split.cashEntries.filter(v => v > 0);
+  const elecParts = split.elecEntries.filter(v => v > 0);
+
+  const cashDetail = cashParts.length > 1
+    ? `${cashParts.map(v => `$${v.toLocaleString("es-MX")}`).join(" + ")} = $${split.cash.toLocaleString("es-MX")}`
+    : `$${split.cash.toLocaleString("es-MX")}`;
+
+  const elecDetail = elecParts.length > 1
+    ? `${elecParts.map(v => `$${v.toLocaleString("es-MX")}`).join(" + ")} = $${split.electronic.toLocaleString("es-MX")}`
+    : `$${split.electronic.toLocaleString("es-MX")}`;
+
+  return `
+    <div class="rh-subbreakdown">
+      <div class="rh-sub-line">💵 Efectivo: <strong>${cashDetail}</strong></div>
+      <div class="rh-sub-line">${secIcon}: <strong>${elecDetail}</strong></div>
+    </div>
+  `;
+}
+
 function renderHistoryList(history) {
   const container = $("routesHistoryList");
   if (history.length === 0) {
-    container.innerHTML = `<div class="search-empty-msg">Aún no has guardado vueltas. Cuando termines tus pedidos, abre <strong>Vuelta Actual</strong> abajo y toca <strong>"Cerrar vuelta y guardar en historial"</strong>.</div>`;
+    container.innerHTML = `<div class="search-empty-msg">Aún no has guardado vueltas. Cuando termines tus pedidos, abre <strong>Vuelta Actual</strong> abajo y desliza <strong>"Desliza para cerrar vuelta →"</strong>.</div>`;
     return;
   }
 
@@ -609,11 +735,14 @@ function renderHistoryList(history) {
       const noteLine = it.tempNote
         ? `<div class="rh-item-note">📝 ${escapeHtml(it.tempNote)}</div>`
         : "";
+      const subHtml = buildItemSubbreakdownHtml(it);
+
       return `
         <div class="rh-item-row">
           <div class="rh-item-left">
             <div class="rh-item-place">${it.icon || "📍"} ${escapeHtml(it.placeName)}</div>
             ${noteLine}
+            ${subHtml}
           </div>
           <div class="rh-item-right">
             <span class="rh-item-amt">$${Number(it.amount || 0).toLocaleString("es-MX")}</span>
@@ -733,7 +862,7 @@ async function optimizeActiveRoute() {
   showToast("✨ Ruta calculada y guardada en caché");
 }
 
-// 7. Modal de Pin + Soporte Múltiples Pedidos y Pagos Mixtos
+// 7. Modal de Pin + Soporte Múltiples Pedidos y Pagos Mixtos con Botones "+ Añadir"
 async function openPinActionModal(pinId, specificStopId = null, forceAddMode = false) {
   selectedModalPinId = pinId;
   const pin = await db.permanentPins.get(pinId);
@@ -801,16 +930,168 @@ async function openPinActionModal(pinId, specificStopId = null, forceAddMode = f
     $("activeAmountEdit").value = activeStop.amount || "";
     $("activeNoteEdit").value = activeStop.tempNote || "";
 
+    const deliverSlider = $("slideDeliverOrder");
+    if (deliverSlider && deliverSlider.resetSlider) deliverSlider.resetSlider(false);
+    $("slideDeliverLabel").textContent = activeStop.delivered
+      ? "Ya entregado · Desliza para reconfirmar →"
+      : "Desliza para entregar →";
+
     selectPayMethodUI(activeStop.payMethod || "efectivo", activeStop);
   }
 
   $("pinModalOverlay").classList.remove("hidden");
 }
 
+function renderMixedEntriesUI(stopObj) {
+  const totalOrderAmt = Number($("activeAmountEdit").value || 0);
+  const split = getStopSplit(stopObj);
+  const cashListEl = $("mixedCashEntriesList");
+  const elecListEl = $("mixedElecEntriesList");
+
+  $("mixedElecColTitle").textContent = split.secType === "transferencia" ? "📲 Transf. ($)" : "💳 Terminal ($)";
+
+  cashListEl.innerHTML = split.cashEntries.map((val, idx) => `
+    <div class="mixed-entry-row">
+      <div class="currency-input-wrap" style="flex:1;">
+        <span class="currency-prefix">$</span>
+        <input type="number" class="mixed-chunk-input" data-kind="cash" data-idx="${idx}" inputmode="decimal" value="${val || ""}" placeholder="0" />
+      </div>
+      ${split.cashEntries.length > 1 ? `<button type="button" class="btn-del-chunk" data-kind="cash" data-idx="${idx}" title="Quitar">&times;</button>` : ""}
+    </div>
+  `).join("");
+
+  elecListEl.innerHTML = split.elecEntries.map((val, idx) => `
+    <div class="mixed-entry-row">
+      <div class="currency-input-wrap" style="flex:1;">
+        <span class="currency-prefix">$</span>
+        <input type="number" class="mixed-chunk-input" data-kind="elec" data-idx="${idx}" inputmode="decimal" value="${val || ""}" placeholder="0" />
+      </div>
+      ${split.elecEntries.length > 1 ? `<button type="button" class="btn-del-chunk" data-kind="elec" data-idx="${idx}" title="Quitar">&times;</button>` : ""}
+    </div>
+  `).join("");
+
+  $("mixedCashSubtotal").textContent = `$${split.cash.toLocaleString("es-MX")}`;
+  $("mixedElecSubtotal").textContent = `$${split.electronic.toLocaleString("es-MX")}`;
+
+  const combinedSum = split.cash + split.electronic;
+  $("mixedTotalBadge").textContent = `Suma: $${combinedSum.toLocaleString("es-MX")}`;
+
+  const diffBanner = $("mixedDiffBanner");
+  if (totalOrderAmt > 0 && combinedSum !== totalOrderAmt) {
+    const diff = totalOrderAmt - combinedSum;
+    diffBanner.classList.remove("hidden", "ok");
+    diffBanner.textContent = diff > 0
+      ? `Faltan $${diff.toLocaleString("es-MX")} para completar los $${totalOrderAmt.toLocaleString("es-MX")} del pedido`
+      : `Sobran $${Math.abs(diff).toLocaleString("es-MX")} respecto a los $${totalOrderAmt.toLocaleString("es-MX")} del pedido`;
+  } else if (totalOrderAmt > 0 && combinedSum === totalOrderAmt) {
+    diffBanner.classList.remove("hidden");
+    diffBanner.classList.add("ok");
+    diffBanner.textContent = `✓ Cuadra exacto con el total del pedido ($${totalOrderAmt.toLocaleString("es-MX")})`;
+  } else {
+    diffBanner.classList.add("hidden");
+  }
+
+  // Vincular inputs dinámicos de cada línea
+  document.querySelectorAll(".mixed-chunk-input").forEach(inp => {
+    inp.addEventListener("input", async (e) => {
+      if (!selectedStopId) return;
+      const stop = await db.activeStops.get(selectedStopId);
+      if (!stop) return;
+
+      const kind = e.target.dataset.kind;
+      const idx = Number(e.target.dataset.idx);
+      const val = Math.max(0, Number(e.target.value || 0));
+
+      const curSplit = getStopSplit(stop);
+      const cashArr = [...curSplit.cashEntries];
+      const elecArr = [...curSplit.elecEntries];
+
+      if (kind === "cash") cashArr[idx] = val;
+      else elecArr[idx] = val;
+
+      const sumCash = cashArr.reduce((a, b) => a + Math.max(0, Number(b || 0)), 0);
+      const sumElec = elecArr.reduce((a, b) => a + Math.max(0, Number(b || 0)), 0);
+
+      const updatedFields = {
+        mixedCashEntries: cashArr,
+        mixedElecEntries: elecArr,
+        mixedCash: sumCash,
+        mixedElectronic: sumElec,
+        paidWith: sumCash,
+        idealChange: 0,
+        actualChange: 0,
+        netCash: sumCash
+      };
+
+      await db.activeStops.update(stop.id, updatedFields);
+
+      $("mixedCashSubtotal").textContent = `$${sumCash.toLocaleString("es-MX")}`;
+      $("mixedElecSubtotal").textContent = `$${sumElec.toLocaleString("es-MX")}`;
+      const newCombined = sumCash + sumElec;
+      $("mixedTotalBadge").textContent = `Suma: $${newCombined.toLocaleString("es-MX")}`;
+
+      const ordAmt = Number($("activeAmountEdit").value || 0);
+      if (ordAmt > 0 && newCombined !== ordAmt) {
+        const d = ordAmt - newCombined;
+        diffBanner.classList.remove("hidden", "ok");
+        diffBanner.textContent = d > 0
+          ? `Faltan $${d.toLocaleString("es-MX")} para completar los $${ordAmt.toLocaleString("es-MX")} del pedido`
+          : `Sobran $${Math.abs(d).toLocaleString("es-MX")} respecto a los $${ordAmt.toLocaleString("es-MX")} del pedido`;
+      } else if (ordAmt > 0) {
+        diffBanner.classList.remove("hidden");
+        diffBanner.classList.add("ok");
+        diffBanner.textContent = `✓ Cuadra exacto con el total del pedido ($${ordAmt.toLocaleString("es-MX")})`;
+      }
+
+      $("actualChangeCarried").value = 0;
+      generateBillBubbles(sumCash, sumCash);
+      await refreshAllUI();
+    });
+  });
+
+  // Botones para borrar una sub-entrada individual
+  document.querySelectorAll(".btn-del-chunk").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      if (!selectedStopId) return;
+      const stop = await db.activeStops.get(selectedStopId);
+      if (!stop) return;
+
+      const kind = btn.dataset.kind;
+      const idx = Number(btn.dataset.idx);
+      const curSplit = getStopSplit(stop);
+      const cashArr = [...curSplit.cashEntries];
+      const elecArr = [...curSplit.elecEntries];
+
+      if (kind === "cash" && cashArr.length > 1) cashArr.splice(idx, 1);
+      if (kind === "elec" && elecArr.length > 1) elecArr.splice(idx, 1);
+
+      const sumCash = cashArr.reduce((a, b) => a + Math.max(0, Number(b || 0)), 0);
+      const sumElec = elecArr.reduce((a, b) => a + Math.max(0, Number(b || 0)), 0);
+
+      const nextStop = {
+        ...stop,
+        mixedCashEntries: cashArr,
+        mixedElecEntries: elecArr,
+        mixedCash: sumCash,
+        mixedElectronic: sumElec,
+        paidWith: sumCash,
+        idealChange: 0,
+        actualChange: 0,
+        netCash: sumCash
+      };
+
+      await db.activeStops.update(stop.id, nextStop);
+      renderMixedEntriesUI(nextStop);
+      generateBillBubbles(sumCash, sumCash);
+      await refreshAllUI();
+    });
+  });
+}
+
 function getEffectiveCashTarget(stopObj) {
   const totalAmt = Number($("activeAmountEdit").value || 0);
   if (stopObj && stopObj.payMethod === "mixto") {
-    return Math.max(0, Number($("mixedCashInput").value || 0));
+    return getStopSplit(stopObj).cash;
   }
   return totalAmt;
 }
@@ -910,16 +1191,14 @@ function selectPayMethodUI(method, stopObj) {
   const totalAmt = Number($("activeAmountEdit").value || 0);
 
   if (isMixed) {
-    const mCash = stopObj && stopObj.mixedCash !== undefined ? Number(stopObj.mixedCash) : 0;
-    const mElec = stopObj && stopObj.mixedElectronic !== undefined ? Number(stopObj.mixedElectronic) : Math.max(0, totalAmt - mCash);
     const secType = stopObj && stopObj.mixedSecondaryType === "transferencia" ? "transferencia" : "terminal";
-
-    $("mixedCashInput").value = mCash || "";
-    $("mixedElectronicInput").value = mElec || "";
     document.querySelectorAll(".mixed-type-pill").forEach(p => {
       p.classList.toggle("active", p.dataset.sectype === secType);
     });
 
+    renderMixedEntriesUI(stopObj || { payMethod: "mixto", amount: totalAmt });
+
+    const mCash = getStopSplit(stopObj || { payMethod: "mixto", amount: totalAmt }).cash;
     $("cashAssistantTitle").textContent = "Cambio para la parte en efectivo del pago mixto:";
     const paid = stopObj && stopObj.paidWith >= mCash ? stopObj.paidWith : mCash;
     const ideal = Math.max(0, paid - mCash);
@@ -1001,7 +1280,7 @@ async function downloadVisibleZoneOffline() {
 async function exportPermanentPins() {
   const pins = await db.permanentPins.toArray();
   const history = await db.routeHistory.toArray();
-  const blob = new Blob([JSON.stringify({ app: "RutaGo", version: 3, exportedAt: new Date().toISOString(), pins, routeHistory: history }, null, 2)], { type: "application/json" });
+  const blob = new Blob([JSON.stringify({ app: "RutaGo", version: 4, exportedAt: new Date().toISOString(), pins, routeHistory: history }, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -1131,6 +1410,38 @@ function openSummaryModal(tabId = "tabAccounts") {
   $("summaryOverlay").classList.remove("hidden");
 }
 
+async function openConfirmFinishModal() {
+  const stops = await db.activeStops.orderBy("orderIndex").toArray();
+  if (stops.length === 0) return;
+
+  const pins = await db.permanentPins.toArray();
+  const pinMap = new Map(pins.map(p => [p.id, p]));
+
+  $("confirmFinishPreview").innerHTML = stops.map((s, idx) => {
+    const p = pinMap.get(s.pinId);
+    const place = p ? p.name : "Punto de entrega";
+    const mLabel = formatMethodBadge(s);
+    const subHtml = buildItemSubbreakdownHtml(s);
+    return `
+      <div class="cp-row">
+        <div>
+          <strong>#${idx + 1} · ${escapeHtml(place)}</strong>
+          ${s.tempNote ? `<div class="cp-note">📝 ${escapeHtml(s.tempNote)}</div>` : ""}
+          ${subHtml}
+        </div>
+        <div style="text-align: right;">
+          <strong>$${Number(s.amount || 0).toLocaleString("es-MX")}</strong>
+          <div style="font-size: 11px; color: var(--gemini-blue);">${mLabel}</div>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  const slider = $("slideConfirmFinishExecute");
+  if (slider && slider.resetSlider) slider.resetSlider(false);
+  $("confirmFinishOverlay").classList.remove("hidden");
+}
+
 // 11. Eventos de Interfaz
 function bindUIEvents() {
   const searchInput = $("pinSearchInput");
@@ -1150,7 +1461,7 @@ function bindUIEvents() {
     const isExp = drawer.classList.contains("expanded");
     $("drawerExpandHint").textContent = isExp ? "▼ Ocultar" : "▲ Todos";
     $("fabStack").style.bottom = isExp
-      ? "calc(60vh + 14px)"
+      ? "calc(62vh + 14px)"
       : "calc(var(--safe-bottom) + 166px)";
   });
 
@@ -1223,6 +1534,8 @@ function bindUIEvents() {
       payMethod: "efectivo",
       mixedCash: 0,
       mixedElectronic: 0,
+      mixedCashEntries: [0],
+      mixedElecEntries: [0],
       mixedSecondaryType: "terminal",
       paidWith: amount,
       idealChange: 0,
@@ -1246,12 +1559,9 @@ function bindUIEvents() {
     if (!stop) return;
 
     if (stop.payMethod === "mixto") {
-      const mCash = Math.min(amt, Number($("mixedCashInput").value || 0));
-      const mElec = Math.max(0, amt - mCash);
-      $("mixedCashInput").value = mCash || "";
-      $("mixedElectronicInput").value = mElec || "";
-      await db.activeStops.update(stop.id, { amount: amt, mixedCash: mCash, mixedElectronic: mElec, netCash: mCash });
-      generateBillBubbles(mCash, mCash);
+      await db.activeStops.update(stop.id, { amount: amt });
+      const updated = await db.activeStops.get(stop.id);
+      renderMixedEntriesUI(updated);
     } else {
       await db.activeStops.update(stop.id, { amount: amt, netCash: amt });
       if (stop.payMethod === "efectivo") {
@@ -1279,19 +1589,25 @@ function bindUIEvents() {
       const amt = Number($("activeAmountEdit").value || 0);
 
       if (method === "mixto") {
-        const defaultCash = stop.mixedCash > 0 ? Math.min(amt, stop.mixedCash) : Math.round(amt / 2);
-        const defaultElec = Math.max(0, amt - defaultCash);
+        const curSplit = getStopSplit(stop);
+        const cashArr = curSplit.cash > 0 ? curSplit.cashEntries : [0];
+        const elecArr = curSplit.electronic > 0 ? curSplit.elecEntries : [0];
+        const sumCash = cashArr.reduce((a, b) => a + b, 0);
+        const sumElec = elecArr.reduce((a, b) => a + b, 0);
+
         const updated = {
           ...stop,
           amount: amt,
           payMethod: "mixto",
-          mixedCash: defaultCash,
-          mixedElectronic: defaultElec,
+          mixedCashEntries: cashArr,
+          mixedElecEntries: elecArr,
+          mixedCash: sumCash,
+          mixedElectronic: sumElec,
           mixedSecondaryType: stop.mixedSecondaryType || "terminal",
-          paidWith: defaultCash,
+          paidWith: sumCash,
           idealChange: 0,
           actualChange: 0,
-          netCash: defaultCash
+          netCash: sumCash
         };
         await db.activeStops.update(stop.id, updated);
         selectPayMethodUI("mixto", updated);
@@ -1303,46 +1619,40 @@ function bindUIEvents() {
     });
   });
 
-  // Auto-cálculo en Pago Mixto al escribir Efectivo
-  $("mixedCashInput").addEventListener("input", async (e) => {
+  // Botón "+ Añadir" en columna Efectivo del Pago Mixto
+  $("btnAddCashChunk").addEventListener("click", async () => {
     if (!selectedStopId) return;
-    const totalAmt = Number($("activeAmountEdit").value || 0);
-    const mCash = Math.max(0, Number(e.target.value || 0));
-    const mElec = Math.max(0, totalAmt - mCash);
-    $("mixedElectronicInput").value = mElec;
-
-    $("actualChangeCarried").value = 0;
-    await db.activeStops.update(selectedStopId, {
-      mixedCash: mCash,
-      mixedElectronic: mElec,
-      paidWith: mCash,
-      idealChange: 0,
-      actualChange: 0,
-      netCash: mCash
-    });
-    generateBillBubbles(mCash, mCash);
-    await refreshAllUI();
+    const stop = await db.activeStops.get(selectedStopId);
+    if (!stop) return;
+    const curSplit = getStopSplit(stop);
+    const cashArr = [...curSplit.cashEntries, 0];
+    const updated = {
+      ...stop,
+      mixedCashEntries: cashArr,
+      mixedElecEntries: curSplit.elecEntries
+    };
+    await db.activeStops.update(stop.id, updated);
+    renderMixedEntriesUI(updated);
+    const inputs = $("mixedCashEntriesList").querySelectorAll("input");
+    if (inputs.length) inputs[inputs.length - 1].focus();
   });
 
-  // Auto-cálculo en Pago Mixto al escribir Tarjeta/Transferencia
-  $("mixedElectronicInput").addEventListener("input", async (e) => {
+  // Botón "+ Añadir" en columna Tarjeta/Transferencia del Pago Mixto
+  $("btnAddElecChunk").addEventListener("click", async () => {
     if (!selectedStopId) return;
-    const totalAmt = Number($("activeAmountEdit").value || 0);
-    const mElec = Math.max(0, Number(e.target.value || 0));
-    const mCash = Math.max(0, totalAmt - mElec);
-    $("mixedCashInput").value = mCash;
-
-    $("actualChangeCarried").value = 0;
-    await db.activeStops.update(selectedStopId, {
-      mixedCash: mCash,
-      mixedElectronic: mElec,
-      paidWith: mCash,
-      idealChange: 0,
-      actualChange: 0,
-      netCash: mCash
-    });
-    generateBillBubbles(mCash, mCash);
-    await refreshAllUI();
+    const stop = await db.activeStops.get(selectedStopId);
+    if (!stop) return;
+    const curSplit = getStopSplit(stop);
+    const elecArr = [...curSplit.elecEntries, 0];
+    const updated = {
+      ...stop,
+      mixedCashEntries: curSplit.cashEntries,
+      mixedElecEntries: elecArr
+    };
+    await db.activeStops.update(stop.id, updated);
+    renderMixedEntriesUI(updated);
+    const inputs = $("mixedElecEntriesList").querySelectorAll("input");
+    if (inputs.length) inputs[inputs.length - 1].focus();
   });
 
   // Cambiar si el resto del pago mixto entra por Terminal o Transferencia
@@ -1354,6 +1664,8 @@ function bindUIEvents() {
         p.classList.toggle("active", p.dataset.sectype === secType);
       });
       await db.activeStops.update(selectedStopId, { mixedSecondaryType: secType });
+      const updated = await db.activeStops.get(selectedStopId);
+      renderMixedEntriesUI(updated);
       await refreshAllUI();
     });
   });
@@ -1379,7 +1691,8 @@ function bindUIEvents() {
     });
   });
 
-  $("btnMarkDelivered").addEventListener("click", async () => {
+  // SLIDER 1: Deslizar para Entregar
+  initSlideControl("slideDeliverOrder", async () => {
     if (!selectedStopId) return;
     await db.activeStops.update(selectedStopId, { delivered: true });
     $("pinModalOverlay").classList.add("hidden");
@@ -1387,47 +1700,55 @@ function bindUIEvents() {
     showToast("✅ Entrega registrada");
   });
 
+  // Botón Quitar Pedido -> Abre modal de confirmación con slider
   $("btnRemoveFromRoute").addEventListener("click", async () => {
     if (!selectedStopId) return;
+    const stop = await db.activeStops.get(selectedStopId);
+    if (!stop) return;
+    const pin = await db.permanentPins.get(stop.pinId);
+    const placeName = pin ? pin.name : "Punto de entrega";
+
+    $("confirmRemoveDetails").innerHTML = `
+      <div class="cp-row">
+        <div>
+          <strong>${pin ? pin.icon : "📍"} ${escapeHtml(placeName)}</strong>
+          ${stop.tempNote ? `<div class="cp-note">📝 ${escapeHtml(stop.tempNote)}</div>` : ""}
+        </div>
+        <div style="text-align: right;">
+          <strong>$${Number(stop.amount || 0).toLocaleString("es-MX")}</strong>
+          <div style="font-size: 11px; color: var(--gemini-blue);">${formatMethodBadge(stop)}</div>
+        </div>
+      </div>
+    `;
+
+    const remSlider = $("slideConfirmRemove");
+    if (remSlider && remSlider.resetSlider) remSlider.resetSlider(false);
+    $("confirmRemoveOverlay").classList.remove("hidden");
+  });
+
+  $("btnCloseConfirmRemove").addEventListener("click", () => $("confirmRemoveOverlay").classList.add("hidden"));
+  $("btnCancelConfirmRemove").addEventListener("click", () => $("confirmRemoveOverlay").classList.add("hidden"));
+
+  // SLIDER 2: Confirmación deslizable para Quitar Pedido
+  initSlideControl("slideConfirmRemove", async () => {
+    if (!selectedStopId) return;
     await db.activeStops.delete(selectedStopId);
+    $("confirmRemoveOverlay").classList.add("hidden");
     $("pinModalOverlay").classList.add("hidden");
     await refreshAllUI();
     showToast("Pedido quitado de la vuelta (pin intacto)");
   });
 
-  // Vista previa de confirmación antes de cerrar la vuelta
-  $("btnFinishRoute").addEventListener("click", async () => {
-    const stops = await db.activeStops.orderBy("orderIndex").toArray();
-    if (stops.length === 0) return;
-
-    const pins = await db.permanentPins.toArray();
-    const pinMap = new Map(pins.map(p => [p.id, p]));
-
-    $("confirmFinishPreview").innerHTML = stops.map((s, idx) => {
-      const p = pinMap.get(s.pinId);
-      const place = p ? p.name : "Punto de entrega";
-      const mLabel = formatMethodBadge(s);
-      return `
-        <div class="cp-row">
-          <div>
-            <strong>#${idx + 1} · ${escapeHtml(place)}</strong>
-            ${s.tempNote ? `<div class="cp-note">📝 ${escapeHtml(s.tempNote)}</div>` : ""}
-          </div>
-          <div style="text-align: right;">
-            <strong>$${Number(s.amount || 0).toLocaleString("es-MX")}</strong>
-            <div style="font-size: 11px; color: var(--gemini-blue);">${mLabel}</div>
-          </div>
-        </div>
-      `;
-    }).join("");
-
-    $("confirmFinishOverlay").classList.remove("hidden");
+  // SLIDER 3: Deslizar en el cajón inferior para abrir vista previa de cerrar vuelta
+  initSlideControl("slideFinishRoute", async () => {
+    await openConfirmFinishModal();
   });
 
   $("btnCloseConfirmFinish").addEventListener("click", () => $("confirmFinishOverlay").classList.add("hidden"));
   $("btnCancelConfirmFinish").addEventListener("click", () => $("confirmFinishOverlay").classList.add("hidden"));
 
-  $("btnConfirmFinishExecute").addEventListener("click", async () => {
+  // SLIDER 4: Deslizar dentro de la confirmación para guardar vuelta en historial
+  initSlideControl("slideConfirmFinishExecute", async () => {
     const stops = await db.activeStops.orderBy("orderIndex").toArray();
     if (stops.length === 0) return;
 
@@ -1436,14 +1757,17 @@ function bindUIEvents() {
 
     const items = stops.map(s => {
       const p = pinMap.get(s.pinId);
+      const split = getStopSplit(s);
       return {
         placeName: p ? p.name : "Punto de entrega",
         icon: p ? p.icon : "📍",
         amount: Number(s.amount || 0),
         payMethod: s.payMethod || "efectivo",
-        mixedCash: Number(s.mixedCash || 0),
-        mixedElectronic: Number(s.mixedElectronic || 0),
-        mixedSecondaryType: s.mixedSecondaryType || "terminal",
+        mixedCash: split.cash,
+        mixedElectronic: split.electronic,
+        mixedCashEntries: split.cashEntries,
+        mixedElecEntries: split.elecEntries,
+        mixedSecondaryType: split.secType,
         tempNote: s.tempNote || ""
       };
     });

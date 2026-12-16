@@ -437,7 +437,7 @@ html, body {
 }
 
 .bottom-drawer.expanded {
-  height: 60vh;
+  height: 62vh;
 }
 
 .drawer-handle-area {
@@ -502,7 +502,7 @@ html, body {
   gap: 8px;
 }
 
-/* Pie protegido dentro del cajón expandido (evita toques accidentales) */
+/* Pie protegido dentro del cajón expandido */
 .drawer-footer-safe {
   padding: 10px 14px 6px;
   border-top: 1px solid var(--border-subtle);
@@ -510,15 +510,117 @@ html, body {
   flex-shrink: 0;
 }
 
-.btn-finish-guarded {
+/* COMPONENTE SLIDE-TO-CONFIRM (Deslizar de izquierda a derecha) */
+.slide-confirm-track {
+  position: relative;
   width: 100%;
-  background: var(--bg-surface-elevated);
-  border: 1px solid rgba(168, 199, 250, 0.35);
-  color: var(--gemini-blue);
+  height: 52px;
   border-radius: var(--radius-pill);
-  padding: 11px 16px;
-  font-size: 13px;
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+  user-select: none;
+  touch-action: pan-y;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.slide-confirm-track .slide-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 52px;
+  border-radius: var(--radius-pill);
+  pointer-events: none;
+  opacity: 0.28;
+}
+
+.slide-confirm-track .slide-label {
+  position: relative;
+  z-index: 2;
+  font-size: 13.5px;
   font-weight: 700;
+  letter-spacing: 0.2px;
+  pointer-events: none;
+  padding-left: 34px;
+  transition: opacity 0.15s ease;
+}
+
+.slide-confirm-track .slide-thumb {
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  z-index: 3;
+  cursor: grab;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+}
+
+.slide-confirm-track .slide-thumb:active {
+  cursor: grabbing;
+}
+
+/* Temas de color para deslizadores */
+.slide-confirm-track.theme-green {
+  border-color: rgba(129, 201, 149, 0.45);
+}
+.slide-confirm-track.theme-green .slide-fill,
+.slide-confirm-track.theme-green .slide-thumb {
+  background: var(--success);
+  color: #0b1911;
+}
+.slide-confirm-track.theme-green .slide-label {
+  color: var(--success);
+}
+
+.slide-confirm-track.theme-blue {
+  border-color: rgba(168, 199, 250, 0.45);
+}
+.slide-confirm-track.theme-blue .slide-fill,
+.slide-confirm-track.theme-blue .slide-thumb {
+  background: var(--gemini-gradient);
+  color: #0b0f17;
+}
+.slide-confirm-track.theme-blue .slide-label {
+  color: var(--gemini-blue);
+}
+
+.slide-confirm-track.theme-danger {
+  border-color: rgba(242, 139, 130, 0.45);
+}
+.slide-confirm-track.theme-danger .slide-fill,
+.slide-confirm-track.theme-danger .slide-thumb {
+  background: var(--danger);
+  color: #1f0a09;
+}
+.slide-confirm-track.theme-danger .slide-label {
+  color: var(--danger);
+}
+
+.protected-actions-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.btn-danger-soft-full {
+  width: 100%;
+  background: var(--danger-bg);
+  color: var(--danger);
+  border: 1px solid rgba(242, 139, 130, 0.25);
+  border-radius: var(--radius-pill);
+  padding: 11px 14px;
+  font-size: 13px;
+  font-weight: 600;
   cursor: pointer;
 }
 
@@ -627,7 +729,7 @@ html, body {
 .bottom-sheet {
   width: 100%;
   max-width: 520px;
-  max-height: 90vh;
+  max-height: 91vh;
   overflow-y: auto;
   background: var(--bg-surface);
   border-top: 1px solid var(--border-subtle);
@@ -684,6 +786,27 @@ html, body {
   border-radius: 50%;
   font-size: 20px;
   cursor: pointer;
+}
+
+/* Inputs con símbolo de pesos ($) fijo */
+.currency-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.currency-prefix {
+  position: absolute;
+  left: 11px;
+  color: var(--success);
+  font-weight: 700;
+  font-size: 14px;
+  pointer-events: none;
+}
+
+.currency-input-wrap input {
+  padding-left: 24px !important;
 }
 
 /* Múltiples pedidos en un mismo negocio */
@@ -765,7 +888,7 @@ html, body {
   margin-bottom: 10px;
 }
 
-/* Vista previa de confirmación antes de cerrar vuelta */
+/* Vista previa de confirmación antes de cerrar vuelta o quitar pedido */
 .confirm-preview-box {
   background: var(--bg-base);
   border: 1px solid var(--border-subtle);
@@ -902,7 +1025,7 @@ html, body {
   color: var(--text-primary);
 }
 
-/* Historial de Vueltas */
+/* Historial de Vueltas con Subdesglose por Negocio */
 .history-section-header {
   display: flex;
   justify-content: space-between;
@@ -1018,6 +1141,29 @@ html, body {
   word-break: break-word;
 }
 
+/* Subdesglose en Historial cuando el negocio pagó mixto */
+.rh-subbreakdown {
+  margin-top: 5px;
+  padding-left: 8px;
+  border-left: 2px solid rgba(197, 138, 249, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rh-sub-line {
+  font-size: 11px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.rh-sub-line strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
 .rh-item-right {
   display: flex;
   flex-direction: column;
@@ -1100,7 +1246,7 @@ html, body {
 
 .form-row-2 {
   display: grid;
-  grid-template-columns: 105px 1fr;
+  grid-template-columns: 112px 1fr;
   gap: 10px;
   margin-bottom: 12px;
 }
@@ -1152,18 +1298,6 @@ input:focus {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  cursor: pointer;
-}
-
-.btn-deliver-success {
-  flex: 1;
-  background: var(--success);
-  color: #0b1911;
-  border: none;
-  border-radius: var(--radius-pill);
-  padding: 13px 18px;
-  font-size: 14px;
-  font-weight: 700;
   cursor: pointer;
 }
 
@@ -1234,27 +1368,126 @@ input:focus {
   color: var(--text-primary);
 }
 
-/* Panel Pago Mixto */
+/* Panel Pago Mixto con botones + Añadir en cada columna */
 .mixed-panel {
-  background: linear-gradient(145deg, rgba(197, 138, 249, 0.12), rgba(19, 19, 20, 0.92));
+  background: linear-gradient(145deg, rgba(197, 138, 249, 0.12), rgba(19, 19, 20, 0.94));
   border: 1px solid rgba(197, 138, 249, 0.35);
   border-radius: var(--radius-md);
   padding: 11px 12px;
   margin-bottom: 10px;
 }
 
-.mixed-header {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--gemini-purple);
-  margin-bottom: 8px;
+.mixed-header-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 9px;
 }
 
-.mixed-inputs-row {
+.mixed-header-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--gemini-purple);
+}
+
+.mixed-sum-badge {
+  font-size: 11.5px;
+  font-weight: 700;
+  background: rgba(197, 138, 249, 0.18);
+  color: var(--text-primary);
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+}
+
+.mixed-cols-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 9px;
+}
+
+.mixed-col-card {
+  background: rgba(19, 19, 20, 0.72);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mixed-col-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+}
+
+.mixed-col-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.btn-add-chunk {
+  background: var(--gemini-blue-bg);
+  border: 1px solid rgba(168, 199, 250, 0.45);
+  color: var(--gemini-blue);
+  border-radius: var(--radius-pill);
+  padding: 3px 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mixed-entries-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mixed-entry-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mixed-entry-row .currency-input-wrap input {
+  padding: 7px 6px 7px 20px !important;
+  font-size: 13.5px;
+  border-radius: 9px;
+}
+
+.mixed-entry-row .currency-prefix {
+  left: 8px;
+  font-size: 12.5px;
+}
+
+.btn-del-chunk {
+  background: rgba(242, 139, 130, 0.15);
+  border: none;
+  color: var(--danger);
+  width: 24px;
+  height: 28px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mixed-col-subtotal {
+  font-size: 11px;
+  color: var(--text-secondary);
+  text-align: right;
+  padding-top: 2px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.mixed-col-subtotal strong {
+  color: var(--success);
+  font-size: 12px;
 }
 
 .mixed-secondary-type-row {
@@ -1286,6 +1519,23 @@ input:focus {
   background: var(--gemini-blue-bg);
   border-color: var(--gemini-blue);
   color: var(--text-primary);
+}
+
+.mixed-diff-banner {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--warning-bg);
+  border: 1px solid rgba(253, 214, 99, 0.35);
+  color: var(--warning);
+}
+
+.mixed-diff-banner.ok {
+  background: var(--success-bg);
+  border-color: rgba(129, 201, 149, 0.35);
+  color: var(--success);
 }
 
 .cash-panel {
