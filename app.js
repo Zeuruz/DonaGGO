@@ -1,16 +1,16 @@
-/* RutaGo v4 · PWA Offline-First para Reparto en iOS
- * - Buscador instantáneo en tiempo real por nombre o nota/descripción del pin
- * - Trazado real calle por calle respetando sentidos de circulación (OSRM en Wi-Fi + caché local en IndexedDB)
- * - Seguimiento automático estilo Waze
- * - Botones directos a Google Maps y Apple Maps
- * - Importador masivo de Google Takeout (.csv / .geojson / .json)
+/* RutaGo v5 · PWA Offline-First para Reparto en iOS
+ * - Conserva intacta la base de datos IndexedDB ("RutaGoDB") con todos tus pines guardados
+ * - Historial por Vuelta / Ruta: guarda cada vuelta con lugar, monto y método de pago
+ * - Control dinámico de "Cuentas por matar" en el restaurante (puedes acumular varias vueltas y liquidarlas cuando toque)
+ * - Buscador instantáneo + trazado real por calles + seguimiento estilo Waze
  */
 
 const db = new Dexie("RutaGoDB");
-db.version(2).stores({
+db.version(3).stores({
   permanentPins: "++id, name, icon, lng, lat, permNote, createdAt",
   activeStops: "++id, pinId, orderIndex, amount, tempNote, payMethod, paidWith, idealChange, actualChange, netCash, delivered",
-  routeCache: "key, geometry, updatedAt"
+  routeCache: "key, geometry, updatedAt",
+  routeHistory: "++id, createdAt, settled, settledAt, totalCash, totalTerminal, totalTransfer, grandTotal, items"
 });
 
 async function ensurePersistentStorage() {
@@ -52,7 +52,6 @@ function showToast(msg) {
   window.__toastTimer = setTimeout(() => t.classList.add("hidden"), 2800);
 }
 
-// Normaliza texto ignorando acentos y mayúsculas para búsqueda rápida
 function normalizeText(str) {
   return String(str || "")
     .toLowerCase()
@@ -60,7 +59,17 @@ function normalizeText(str) {
     .replace(/[̀-ͯ]/g, "");
 }
 
-// 1. Inicializar Mapa con fallback seguro
+function formatShortDate(ts) {
+  const d = new Date(ts);
+  const hoy = new Date();
+  const isToday = d.toDateString() === hoy.toDateString();
+  const hora = d.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" });
+  if (isToday) return `Hoy · ${hora}`;
+  const fecha = d.toLocaleDateString("es-MX", { day: "numeric", month: "short" });
+  return `${fecha} · ${hora}`;
+}
+
+// 1. Inicializar Mapa
 function initMap() {
   if (typeof maplibregl === "undefined") {
     showToast("Error cargando librería de mapa. Revisa conexión.");
@@ -159,7 +168,7 @@ function updatePinLabelsVisibility() {
   });
 }
 
-// 2. Buscador Instantáneo de Pines (Nombre + Descripción Permanente)
+// 2. Buscador Instantáneo de Pines
 function renderSearchResults(rawQuery) {
   const dropdown = $("searchResultsDropdown");
   const clearBtn = $("btnClearSearch");
@@ -225,7 +234,7 @@ function closeSearchDropdown() {
   $("searchResultsDropdown").classList.add("hidden");
 }
 
-// 3. GPS Inteligente con orientación rumbo estilo Waze
+// 3. GPS Inteligente estilo Waze
 function startBatterySmartGPS() {
   if (!("geolocation" in navigator)) return;
 
@@ -343,10 +352,11 @@ async function drawRouteLine(pins, stops) {
   });
 }
 
-// 5. Renderizado de Pines Permanentes + Lista Activa
+// 5. Renderizado de Pines, Vuelta Actual e Historial de Cuentas
 async function refreshAllUI() {
   const pins = await db.permanentPins.toArray();
   const stops = await db.activeStops.orderBy("orderIndex").toArray();
+  const history = await db.routeHistory.orderBy("createdAt").reverse().toArray();
   const stopByPinId = new Map(stops.map(s => [s.pinId, s]));
 
   cachedPinsList = pins;
@@ -408,7 +418,7 @@ async function refreshAllUI() {
   updatePinLabelsVisibility();
   await drawRouteLine(pins, stops);
   renderDrawerStops(pins, stops);
-  updateTopHUD(stops);
+  updateTopHUDAndHistory(stops, history);
   $("totalSavedPinsCount").textContent = pins.length;
 }
 
@@ -450,34 +460,133 @@ function renderDrawerStops(pins, stops) {
   }).join("");
 }
 
-function updateTopHUD(stops) {
-  const total = stops.length;
-  const delivered = stops.filter(s => s.delivered).length;
-  const pct = total > 0 ? Math.round((delivered / total) * 100) : 0;
-
-  $("hudTitle").textContent = total === 0 ? "Sin ruta activa" : (delivered === total ? "¡Ruta completada!" : "Ruta en curso");
-  $("hudCounter").textContent = `${delivered}/${total} paradas`;
-  $("hudProgressBar").style.width = `${pct}%`;
-
+function computeStopsTotals(stopsList) {
   let cash = 0, terminal = 0, transfer = 0;
-  stops.forEach(s => {
-    if (!s.delivered) return;
+  stopsList.forEach(s => {
     const amt = Number(s.amount || 0);
     if (s.payMethod === "efectivo") {
-      cash += (s.netCash !== undefined && s.netCash !== null) ? Number(s.netCash) : amt;
+      cash += amt;
     } else if (s.payMethod === "terminal") {
       terminal += amt;
     } else if (s.payMethod === "transferencia") {
       transfer += amt;
     }
   });
+  return { cash, terminal, transfer, grandTotal: cash + terminal + transfer };
+}
 
-  const grandTotal = cash + terminal + transfer;
-  $("hudTotalCash").textContent = `$${grandTotal.toLocaleString("es-MX")}`;
-  $("cutCash").textContent = `$${cash.toLocaleString("es-MX")}`;
-  $("cutTerminal").textContent = `$${terminal.toLocaleString("es-MX")}`;
-  $("cutTransfer").textContent = `$${transfer.toLocaleString("es-MX")}`;
-  $("cutTotal").textContent = `$${grandTotal.toLocaleString("es-MX")}`;
+function updateTopHUDAndHistory(stops, history) {
+  const total = stops.length;
+  const delivered = stops.filter(s => s.delivered).length;
+  const pct = total > 0 ? Math.round((delivered / total) * 100) : 0;
+
+  $("hudTitle").textContent = total === 0 ? "Sin vuelta activa" : (delivered === total ? "¡Vuelta lista para guardar!" : "Vuelta en curso");
+  $("hudCounter").textContent = `${delivered}/${total} paradas`;
+  $("hudProgressBar").style.width = `${pct}%`;
+
+  // Sumar lo pendiente por matar (vueltas guardadas sin matar + lo entregado en la vuelta actual)
+  const unsettledRoutes = history.filter(h => !h.settled);
+  let pendingCash = 0, pendingTerm = 0, pendingTransf = 0;
+
+  unsettledRoutes.forEach(r => {
+    pendingCash += Number(r.totalCash || 0);
+    pendingTerm += Number(r.totalTerminal || 0);
+    pendingTransf += Number(r.totalTransfer || 0);
+  });
+
+  const activeDelivered = stops.filter(s => s.delivered);
+  const activeTotals = computeStopsTotals(activeDelivered);
+  pendingCash += activeTotals.cash;
+  pendingTerm += activeTotals.terminal;
+  pendingTransf += activeTotals.transfer;
+
+  const pendingGrandTotal = pendingCash + pendingTerm + pendingTransf;
+
+  $("hudUnsettledCash").textContent = `$${pendingGrandTotal.toLocaleString("es-MX")}`;
+  $("unsettledGrandTotal").textContent = `$${pendingGrandTotal.toLocaleString("es-MX")}`;
+  $("unsettledCash").textContent = `$${pendingCash.toLocaleString("es-MX")}`;
+  $("unsettledTerminal").textContent = `$${pendingTerm.toLocaleString("es-MX")}`;
+  $("unsettledTransfer").textContent = `$${pendingTransf.toLocaleString("es-MX")}`;
+
+  const pendingCount = unsettledRoutes.length;
+  $("tabPendingBadge").textContent = pendingCount;
+  const histChip = $("btnHistoryChip");
+  const histTxt = $("historyChipText");
+  if (pendingCount > 0) {
+    histChip.classList.add("has-pending");
+    histTxt.textContent = `Por matar (${pendingCount})`;
+  } else {
+    histChip.classList.remove("has-pending");
+    histTxt.textContent = "Historial · Cuentas";
+  }
+
+  const heroCard = $("unsettledHeroCard");
+  heroCard.classList.toggle("all-clear", pendingGrandTotal === 0 && pendingCount === 0);
+  $("btnSettleAllPending").classList.toggle("hidden", pendingCount === 0);
+
+  const hasSettled = history.some(h => h.settled);
+  $("btnClearSettledHistory").classList.toggle("hidden", !hasSettled);
+
+  renderHistoryList(history);
+}
+
+function renderHistoryList(history) {
+  const container = $("routesHistoryList");
+  if (history.length === 0) {
+    container.innerHTML = `<div class="search-empty-msg">Aún no has guardado vueltas. Cuando termines tus entregas toca <strong>"Guardar vuelta"</strong> para registrar el ticket aquí.</div>`;
+    return;
+  }
+
+  container.innerHTML = history.map((route, idx) => {
+    const vueltaNum = history.length - idx;
+    const isSettled = Boolean(route.settled);
+    const badgeClass = isSettled ? "settled" : "pending";
+    const badgeText = isSettled ? "✅ Cuenta matada" : "⏳ Por matar";
+    const btnText = isSettled ? "Reabrir cuenta" : "✅ Marcar cuenta matada";
+
+    const itemsHtml = (route.items || []).map(it => {
+      const mIcon = it.payMethod === "terminal" ? "💳 Terminal" :
+                    it.payMethod === "transferencia" ? "📲 Transf." : "💵 Efectivo";
+      return `
+        <div class="rh-item-row">
+          <span class="rh-item-place">${it.icon || "📍"} ${escapeHtml(it.placeName)}</span>
+          <div class="rh-item-right">
+            <span class="rh-method-pill">${mIcon}</span>
+            <span class="rh-item-amt">$${Number(it.amount || 0).toLocaleString("es-MX")}</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    return `
+      <div class="route-history-card ${isSettled ? "settled" : ""}">
+        <div class="rh-header">
+          <div>
+            <div class="rh-title">Vuelta #${vueltaNum} · ${(route.items || []).length} entregas</div>
+            <div class="rh-date">${formatShortDate(route.createdAt)}</div>
+          </div>
+          <span class="rh-status-badge ${badgeClass}">${badgeText}</span>
+        </div>
+        <div class="rh-items-list">${itemsHtml}</div>
+        <div class="rh-footer">
+          <span class="rh-total-label">Total vuelta: $${Number(route.grandTotal || 0).toLocaleString("es-MX")}</span>
+          <button type="button" class="btn-settle-route" onclick="toggleRouteSettled(${route.id})">${btnText}</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function toggleRouteSettled(routeId) {
+  const item = await db.routeHistory.get(routeId);
+  if (!item) return;
+  const nextState = !item.settled;
+  await db.routeHistory.update(routeId, {
+    settled: nextState,
+    settledAt: nextState ? Date.now() : null
+  });
+  await refreshAllUI();
+  showToast(nextState ? "✅ Cuenta marcada como matada" : "Cuenta marcada como pendiente");
 }
 
 // 6. Optimización Local de Orden de Paradas
@@ -733,11 +842,11 @@ function selectIconChoice(icon) {
   });
 }
 
-// 9. Pre-descarga de Zona Visible en Wi-Fi para Caché Offline
+// 9. Pre-descarga de Zona Visible en Wi-Fi
 async function downloadVisibleZoneOffline() {
   if (!map) return;
   const btnText = $("offlineBtnText");
-  btnText.textContent = "Guardando zona...";
+  btnText.textContent = "Guardando...";
   showToast("Descargando calles de la zona visible en caché...");
 
   const currentCenter = map.getCenter();
@@ -750,19 +859,20 @@ async function downloadVisibleZoneOffline() {
   }
   map.jumpTo({ center: currentCenter, zoom: currentZoom });
 
-  btnText.textContent = "Zona guardada ✓";
+  btnText.textContent = "Guardado ✓";
   showToast("Mapa de esta zona guardado para uso sin datos");
-  setTimeout(() => { btnText.textContent = "Guardar mapa Wi-Fi"; }, 3500);
+  setTimeout(() => { btnText.textContent = "Guardar mapa"; }, 3500);
 }
 
-// 10. Importación Masiva (Google Takeout CSV / GeoJSON / Respaldo JSON)
+// 10. Importación Masiva y Respaldo
 async function exportPermanentPins() {
   const pins = await db.permanentPins.toArray();
-  const blob = new Blob([JSON.stringify({ app: "RutaGo", version: 1, exportedAt: new Date().toISOString(), pins }, null, 2)], { type: "application/json" });
+  const history = await db.routeHistory.toArray();
+  const blob = new Blob([JSON.stringify({ app: "RutaGo", version: 2, exportedAt: new Date().toISOString(), pins, routeHistory: history }, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `respaldo-pines-rutago-${new Date().toISOString().slice(0, 10)}.json`;
+  a.download = `respaldo-rutago-${new Date().toISOString().slice(0, 10)}.json`;
   a.click();
   URL.revokeObjectURL(url);
   showToast("Respaldo descargado");
@@ -773,6 +883,8 @@ function extractLatLngFromGoogleUrl(urlStr) {
   let m = urlStr.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
   if (m) return { lat: parseFloat(m[1]), lng: parseFloat(m[2]) };
   m = urlStr.match(/[@?=](-?\d+\.\d+),\s*(-?\d+\.\d+)/);
+  if (m) return { lat: parseFloat(m[1]), lng: parseFloat(m[2]) };
+  m = urlStr.match(/\/search\/(-?\d+\.\d+),\s*(-?\d+\.\d+)/);
   if (m) return { lat: parseFloat(m[1]), lng: parseFloat(m[2]) };
   return null;
 }
@@ -808,72 +920,54 @@ async function importPermanentPins(file) {
     if (fname.endsWith(".csv")) {
       const rows = parseCSVRows(text);
       if (rows.length < 2) throw new Error("CSV vacío");
-      const headers = rows[0].map(h => h.toLowerCase());
+      const headerRowIdx = rows.findIndex(r => r.some(c => ["título", "title", "url"].includes(c.toLowerCase())));
+      const startIdx = headerRowIdx >= 0 ? headerRowIdx : 0;
+      const headers = rows[startIdx].map(h => h.toLowerCase());
       const titleIdx = headers.findIndex(h => h.includes("título") || h.includes("title") || h.includes("nombre") || h.includes("name"));
       const noteIdx = headers.findIndex(h => h.includes("nota") || h.includes("note") || h.includes("comentario"));
       const urlIdx = headers.findIndex(h => h.includes("url") || h.includes("enlace") || h.includes("link"));
-      const latIdx = headers.findIndex(h => h === "lat" || h === "latitude" || h === "latitud");
-      const lngIdx = headers.findIndex(h => h === "lng" || h === "lon" || h === "longitude" || h === "longitud");
 
-      for (let r = 1; r < rows.length; r++) {
+      for (let r = startIdx + 1; r < rows.length; r++) {
         const cols = rows[r];
-        const name = cols[titleIdx >= 0 ? titleIdx : 0];
-        if (!name) continue;
-        let coords = null;
-        if (latIdx >= 0 && lngIdx >= 0 && cols[latIdx] && cols[lngIdx]) {
-          coords = { lat: parseFloat(cols[latIdx]), lng: parseFloat(cols[lngIdx]) };
-        } else if (urlIdx >= 0 && cols[urlIdx]) {
-          coords = extractLatLngFromGoogleUrl(cols[urlIdx]);
-        } else {
+        let rawTitle = (cols[titleIdx >= 0 ? titleIdx : 0] || "").trim();
+        const rawNote = noteIdx >= 0 ? (cols[noteIdx] || "").trim() : "";
+        let coords = urlIdx >= 0 ? extractLatLngFromGoogleUrl(cols[urlIdx]) : null;
+        if (!coords) {
           for (const c of cols) {
             coords = extractLatLngFromGoogleUrl(c);
             if (coords) break;
           }
         }
         if (coords && !Number.isNaN(coords.lat) && !Number.isNaN(coords.lng)) {
+          const isGeneric = !rawTitle || ["pin colocado", "ubicación marcada", "ubicacion marcada", "dropped pin"].includes(rawTitle.toLowerCase());
+          const finalName = isGeneric ? (rawNote || "Pin marcado") : rawTitle;
+          const finalNote = isGeneric ? "" : (rawNote.toLowerCase() !== rawTitle.toLowerCase() ? rawNote : "");
           toInsert.push({
-            name,
+            name: finalName,
             icon: "📦",
             lng: coords.lng,
             lat: coords.lat,
-            permNote: noteIdx >= 0 ? (cols[noteIdx] || "") : "",
+            permNote: finalNote,
             createdAt: Date.now()
           });
         }
       }
     } else {
       const parsed = JSON.parse(text);
-      if (parsed.type === "FeatureCollection" && Array.isArray(parsed.features)) {
-        parsed.features.forEach(f => {
-          if (f.geometry && f.geometry.type === "Point" && Array.isArray(f.geometry.coordinates)) {
-            const props = f.properties || {};
-            const title = props.Title || props.name || props["Location"]?.["Business Name"] || "Punto Importado";
-            toInsert.push({
-              name: title,
-              icon: "📦",
-              lng: Number(f.geometry.coordinates[0]),
-              lat: Number(f.geometry.coordinates[1]),
-              permNote: props.Comment || props.note || "",
-              createdAt: Date.now()
-            });
-          }
-        });
-      } else {
-        const list = Array.isArray(parsed) ? parsed : parsed.pins;
-        if (!Array.isArray(list)) throw new Error("Formato no reconocido");
-        list.forEach(item => {
-          if (item.name && typeof item.lng === "number" && typeof item.lat === "number") {
-            toInsert.push({
-              name: item.name,
-              icon: item.icon || "🏠",
-              lng: item.lng,
-              lat: item.lat,
-              permNote: item.permNote || "",
-              createdAt: item.createdAt || Date.now()
-            });
-          }
-        });
-      }
+      const list = Array.isArray(parsed) ? parsed : parsed.pins;
+      if (!Array.isArray(list)) throw new Error("Formato no reconocido");
+      list.forEach(item => {
+        if (item.name && typeof item.lng === "number" && typeof item.lat === "number") {
+          toInsert.push({
+            name: item.name,
+            icon: item.icon || "🏠",
+            lng: item.lng,
+            lat: item.lat,
+            permNote: item.permNote || "",
+            createdAt: item.createdAt || Date.now()
+          });
+        }
+      });
     }
 
     if (toInsert.length === 0) {
@@ -886,7 +980,7 @@ async function importPermanentPins(file) {
     showToast(`🎉 ${toInsert.length} pines importados al mapa`);
   } catch (e) {
     console.error(e);
-    showToast("Error al leer el archivo. Usa .csv de Google Takeout o .json");
+    showToast("Error al leer el archivo.");
   }
 }
 
@@ -894,9 +988,18 @@ function escapeHtml(str) {
   return String(str).replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
 }
 
+function openSummaryModal(tabId = "tabAccounts") {
+  document.querySelectorAll(".modal-tab-btn").forEach(b => {
+    b.classList.toggle("active", b.dataset.tab === tabId);
+  });
+  document.querySelectorAll(".tab-panel").forEach(p => {
+    p.classList.toggle("hidden", p.id !== tabId);
+  });
+  $("summaryOverlay").classList.remove("hidden");
+}
+
 // 11. Eventos de Interfaz
 function bindUIEvents() {
-  // Buscador instantáneo
   const searchInput = $("pinSearchInput");
   searchInput.addEventListener("input", (e) => renderSearchResults(e.target.value));
   searchInput.addEventListener("focus", (e) => {
@@ -1049,15 +1152,67 @@ function bindUIEvents() {
     await db.activeStops.delete(stop.id);
     $("pinModalOverlay").classList.add("hidden");
     await refreshAllUI();
-    showToast("Quitado de la ruta de hoy (pin intacto)");
+    showToast("Quitado de la vuelta (pin intacto)");
   });
 
+  // Guardar vuelta en el historial y liberar el mapa para la siguiente vuelta
   $("btnFinishRoute").addEventListener("click", async () => {
-    if (!confirm("¿Finalizar la ruta de hoy? Se limpiarán las paradas y cobros del día, pero todos tus pines permanentes seguirán intactos en el mapa.")) return;
+    const stops = await db.activeStops.orderBy("orderIndex").toArray();
+    if (stops.length === 0) return;
+
+    const pins = await db.permanentPins.toArray();
+    const pinMap = new Map(pins.map(p => [p.id, p]));
+
+    const items = stops.map(s => {
+      const p = pinMap.get(s.pinId);
+      return {
+        placeName: p ? p.name : "Punto de entrega",
+        icon: p ? p.icon : "📍",
+        amount: Number(s.amount || 0),
+        payMethod: s.payMethod || "efectivo",
+        tempNote: s.tempNote || ""
+      };
+    });
+
+    const totals = computeStopsTotals(stops);
+
+    await db.routeHistory.add({
+      createdAt: Date.now(),
+      settled: false,
+      settledAt: null,
+      totalCash: totals.cash,
+      totalTerminal: totals.terminal,
+      totalTransfer: totals.transfer,
+      grandTotal: totals.grandTotal,
+      items
+    });
+
     await db.activeStops.clear();
     await refreshAllUI();
-    $("summaryOverlay").classList.remove("hidden");
-    showToast("Ruta finalizada · Pines permanentes listos para mañana");
+    openSummaryModal("tabAccounts");
+    showToast("📋 Vuelta guardada en historial · Lista para la siguiente");
+  });
+
+  // Matar todas las cuentas pendientes de golpe
+  $("btnSettleAllPending").addEventListener("click", async () => {
+    const unsettled = await db.routeHistory.filter(r => !r.settled).toArray();
+    if (unsettled.length === 0) return;
+    await db.transaction("rw", db.routeHistory, async () => {
+      for (const r of unsettled) {
+        await db.routeHistory.update(r.id, { settled: true, settledAt: Date.now() });
+      }
+    });
+    await refreshAllUI();
+    showToast("✅ ¡Todas las cuentas quedaron matadas!");
+  });
+
+  // Limpiar historial de cuentas que ya fueron matadas
+  $("btnClearSettledHistory").addEventListener("click", async () => {
+    if (!confirm("¿Borrar del historial las vueltas que ya tienen cuenta matada?")) return;
+    const settled = await db.routeHistory.filter(r => Boolean(r.settled)).toArray();
+    await db.routeHistory.bulkDelete(settled.map(s => s.id));
+    await refreshAllUI();
+    showToast("Historial liquidado limpio");
   });
 
   $("btnOptimizeRoute").addEventListener("click", optimizeActiveRoute);
@@ -1070,9 +1225,14 @@ function bindUIEvents() {
     setFollowMode(!isFollowingGPS);
   });
 
-  $("btnOpenSummary").addEventListener("click", () => $("summaryOverlay").classList.remove("hidden"));
-  $("btnBackupMenu").addEventListener("click", () => $("summaryOverlay").classList.remove("hidden"));
+  $("btnOpenSummary").addEventListener("click", () => openSummaryModal("tabAccounts"));
+  $("btnHistoryChip").addEventListener("click", () => openSummaryModal("tabAccounts"));
+  $("btnBackupMenu").addEventListener("click", () => openSummaryModal("tabPins"));
   $("btnCloseSummary").addEventListener("click", () => $("summaryOverlay").classList.add("hidden"));
+
+  document.querySelectorAll(".modal-tab-btn").forEach(btn => {
+    btn.addEventListener("click", () => openSummaryModal(btn.dataset.tab));
+  });
 
   $("btnExportPins").addEventListener("click", exportPermanentPins);
   $("inputImportPins").addEventListener("change", (e) => {

@@ -27,7 +27,7 @@
 
   <!-- Barra Superior Flotante (Progreso + Buscador + Chips) -->
   <header class="top-hud">
-    <div class="hud-pill progress-pill" id="btnOpenSummary" role="button" tabindex="0" aria-label="Ver resumen y corte">
+    <div class="hud-pill progress-pill" id="btnOpenSummary" role="button" tabindex="0" aria-label="Ver historial y cuentas por matar">
       <div class="hud-status-dot" id="netStatusDot" title="Modo Offline Listo"></div>
       <div class="hud-progress-info">
         <div class="hud-progress-top">
@@ -39,8 +39,8 @@
         </div>
       </div>
       <div class="hud-cash-preview">
-        <span class="hud-cash-label">Cobrado</span>
-        <span id="hudTotalCash" class="hud-cash-value">$0</span>
+        <span class="hud-cash-label">Por matar</span>
+        <span id="hudUnsettledCash" class="hud-cash-value warning-text">$0</span>
       </div>
     </div>
 
@@ -55,17 +55,21 @@
     </div>
 
     <div class="hud-actions-row">
-      <button class="chip-btn" id="btnOfflineDownload" title="Guardar zona visible en caché Wi-Fi">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-        <span id="offlineBtnText">Guardar mapa Wi-Fi</span>
+      <button class="chip-btn history-chip" id="btnHistoryChip" title="Ver historial de vueltas y cuentas por matar">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+        <span id="historyChipText">Historial · Cuentas</span>
       </button>
       <button class="chip-btn active-follow" id="btnFollowMe" title="Seguimiento automático estilo Waze">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
         <span id="followBtnText">Siguiendo GPS</span>
       </button>
+      <button class="chip-btn" id="btnOfflineDownload" title="Guardar zona visible en caché Wi-Fi">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span id="offlineBtnText">Guardar mapa</span>
+      </button>
       <button class="chip-btn" id="btnBackupMenu" title="Importar Google Maps y respaldar pines">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
-        <span>Pines / Importar</span>
+        <span>Pines</span>
       </button>
     </div>
   </header>
@@ -94,10 +98,10 @@
       <div class="drawer-handle"></div>
       <div class="drawer-header-bar">
         <div>
-          <h2 class="drawer-title">Ruta de Hoy <span id="routeTypeBadge" class="route-type-pill"></span></h2>
+          <h2 class="drawer-title">Vuelta Actual <span id="routeTypeBadge" class="route-type-pill"></span></h2>
           <p class="drawer-subtitle" id="drawerSubtitle">Toca un pin en el mapa y dale "Añadir a la ruta"</p>
         </div>
-        <button id="btnFinishRoute" class="btn-finish-soft hidden">Finalizar ruta</button>
+        <button id="btnFinishRoute" class="btn-finish-soft hidden">Guardar vuelta</button>
       </div>
     </div>
 
@@ -261,43 +265,77 @@
     </div>
   </div>
 
-  <!-- MODAL: Corte del Día, Importar Lista Google Maps y Respaldo -->
+  <!-- MODAL: Historial de Vueltas, Cuentas por Matar y Respaldo -->
   <div id="summaryOverlay" class="sheet-overlay hidden">
     <div class="bottom-sheet">
       <div class="sheet-header">
-        <h3>Corte, Importar y Respaldo</h3>
+        <div>
+          <h3>Historial y Cuentas por Matar</h3>
+          <p class="muted-text">Registra tus vueltas y liquida los tickets en el restaurante</p>
+        </div>
         <button class="icon-close-btn" id="btnCloseSummary">&times;</button>
       </div>
-      <div class="sheet-body">
-        <div class="cut-grid">
-          <div class="cut-card">
-            <span class="cut-label">💵 Efectivo en bolsa</span>
-            <strong id="cutCash" class="cut-val">$0</strong>
+
+      <!-- Pestañas internas -->
+      <div class="modal-tabs">
+        <button type="button" class="modal-tab-btn active" data-tab="tabAccounts">
+          🧾 Cuentas (<span id="tabPendingBadge">0</span>)
+        </button>
+        <button type="button" class="modal-tab-btn" data-tab="tabPins">
+          📍 Pines (<span id="totalSavedPinsCount">0</span>)
+        </button>
+      </div>
+
+      <!-- TAB 1: Cuentas por matar e historial de vueltas -->
+      <div id="tabAccounts" class="tab-panel">
+        <!-- Resumen dinámico de lo pendiente por matar -->
+        <div class="unsettled-hero-card" id="unsettledHeroCard">
+          <div class="unsettled-top">
+            <div>
+              <span class="unsettled-label">PENDIENTE POR MATAR EN RESTAURANTE</span>
+              <div class="unsettled-big" id="unsettledGrandTotal">$0</div>
+            </div>
+            <button type="button" id="btnSettleAllPending" class="btn-settle-all hidden">
+              ✅ Matar todas las cuentas
+            </button>
           </div>
-          <div class="cut-card">
-            <span class="cut-label">💳 Terminal</span>
-            <strong id="cutTerminal" class="cut-val">$0</strong>
-          </div>
-          <div class="cut-card">
-            <span class="cut-label">📲 Transferencia</span>
-            <strong id="cutTransfer" class="cut-val">$0</strong>
-          </div>
-          <div class="cut-card total">
-            <span class="cut-label">Total Cobrado</span>
-            <strong id="cutTotal" class="cut-val">$0</strong>
+          <div class="cut-grid compact">
+            <div class="cut-card">
+              <span class="cut-label">💵 Efectivo</span>
+              <strong id="unsettledCash" class="cut-val">$0</strong>
+            </div>
+            <div class="cut-card">
+              <span class="cut-label">💳 Terminal</span>
+              <strong id="unsettledTerminal" class="cut-val">$0</strong>
+            </div>
+            <div class="cut-card">
+              <span class="cut-label">📲 Transf.</span>
+              <strong id="unsettledTransfer" class="cut-val">$0</strong>
+            </div>
           </div>
         </div>
 
-        <div class="backup-section">
-          <h4>Pines Permanentes Guardados (<span id="totalSavedPinsCount">0</span>)</h4>
-          <p class="muted-text">Importa tus listas de Google Maps (archivo <strong>.csv</strong> de Google Takeout o respaldo <strong>.json</strong>) de golpe sin capturar uno por uno:</p>
-          <div class="sheet-actions" style="margin-top: 10px; flex-wrap: wrap;">
-            <label class="btn-gemini-primary file-upload-label" style="padding: 11px 14px; font-size: 13px;">
-              📥 Importar Lista Google Maps (.csv / .json)
-              <input type="file" id="inputImportPins" accept=".json,.csv,.geojson" hidden />
-            </label>
-            <button id="btnExportPins" class="btn-secondary-pill">⬇ Exportar Respaldo</button>
-          </div>
+        <div class="history-section-header">
+          <h4>Historial de Vueltas / Rutas</h4>
+          <button type="button" id="btnClearSettledHistory" class="btn-text-subtle hidden">Limpiar ya matadas</button>
+        </div>
+
+        <div id="routesHistoryList" class="history-list">
+          <!-- Tarjetas de vueltas guardadas -->
+        </div>
+      </div>
+
+      <!-- TAB 2: Pines permanentes e Importar / Exportar -->
+      <div id="tabPins" class="tab-panel hidden">
+        <p class="muted-text" style="margin-bottom: 12px;">
+          Tus pines permanentes están protegidos en la memoria de tu teléfono. Cuando actualices la app en GitHub, todos tus pines y tu historial se conservan intactos.
+        </p>
+        <div class="sheet-actions" style="flex-direction: column; align-items: stretch;">
+          <label class="btn-gemini-primary file-upload-label">
+            📥 Importar Lista Google Maps (.csv / .json)
+            <input type="file" id="inputImportPins" accept=".json,.csv,.geojson" hidden />
+          </label>
+          <button id="btnExportPins" class="btn-secondary-pill">⬇ Exportar Respaldo Completo (.json)</button>
         </div>
       </div>
     </div>
