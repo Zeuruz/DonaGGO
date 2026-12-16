@@ -714,13 +714,13 @@ function parseCSVRows(text) {
   let row = [], cur = "", inQuotes = false;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
+    const code = ch.charCodeAt(0);
     if (ch === '"') {
       if (inQuotes && text[i + 1] === '"') { cur += '"'; i++; }
       else inQuotes = !inQuotes;
     } else if (ch === "," && !inQuotes) {
       row.push(cur.trim()); cur = "";
-    } else if ((ch === "
-" || ch === "") && !inQuotes) {
+    } else if ((code === 10 || code === 13) && !inQuotes) {
       if (cur.length > 0 || row.length > 0) { row.push(cur.trim()); rows.push(row); }
       row = []; cur = "";
     } else {
